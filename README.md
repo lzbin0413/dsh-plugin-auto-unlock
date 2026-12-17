@@ -20,4 +20,4 @@ DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVau
 
 ## 状态
 
-v0.1.0：显示元数据已补，已在本机 desktop profile 用 `plugin_manager` 的 `install_bundle` 试装（`include:dsh-plugin-auto-unlock`，enabled，fiberPhase active）。已实测 `dsh_screen_guard` 的 `status`、`privacy_status` 只读动作；`enroll` / `unlock` / `lock` / `privacy_on` / `privacy_off` 未实测。无浏览器控制，Plugin Manager 页面渲染未验证。撤销已存密码：钥匙串访问里搜 `ai.dsh.screen-guard` 删除。
+v0.1.0：显示元数据已补，已在本机 desktop profile 用 `plugin_manager` 的 `install_bundle` 试装（`include:dsh-plugin-auto-unlock`，enabled，fiberPhase active）。已实测全部 7 个动作：`status` / `privacy_status` / `privacy_on` / `privacy_off` / `enroll` / `lock` / `unlock`（真实锁屏→解锁成功）。`relock_on_task_end` 的任务结束自动回锁未单独验证；无浏览器控制，Plugin Manager 页面渲染未验证；遮罩对截屏是否不可见仍未验。撤销已存密码：钥匙串访问里搜 `ai.dsh.screen-guard` 删除。
