@@ -1,10 +1,10 @@
 # dsh-plugin-auto-unlock
 
-DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVault 开机解锁）。在对话里让 Agent 调 `dsh_screen_guard` 工具：先 `status`，首次用 `enroll` 在用户本机隐藏输入框输一次屏幕密码，存入钥匙串 `ai.dsh.screen-guard`。自 v0.3.0 起，`cua_run_code` 执行前发现锁屏会自动开隐私屏并解锁，无需先手动调 `dsh_screen_guard`。
+DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVault 开机解锁）。在对话里让 Agent 调 `dsh_screen_guard` 工具：先 `status`，首次用 `enroll` 在用户本机隐藏输入框输一次屏幕密码，存入钥匙串 `ai.dsh.screen-guard`。自 v0.3.0 起，`cua_run_code` 执行前发现锁屏会自动开隐私屏并解锁，无需先手动调 `dsh_screen_guard`。v0.4.0 起加入通用「人工接管」接口：`human_handoff` / `human_resume`。
 
 ## 工具
 
-注册 `dsh_screen_guard`，动作：`status` / `enroll` / `unlock` / `lock` / `privacy_on` / `privacy_off` / `privacy_status`。
+注册 `dsh_screen_guard`，动作：`status` / `enroll` / `unlock` / `lock` / `privacy_on` / `privacy_off` / `privacy_status` / `human_handoff` / `human_resume`。
 
 - `enroll`：在用户本人面前弹隐藏输入框，把屏幕密码一次存进 macOS 钥匙串的 `ai.dsh.screen-guard` 专用条目。密码不走对话，也不作为工具参数。
 - `unlock`：读取该条目并输入；默认 `privacy_on_unlock: true`——**先把每块显示器盖蓝底白字「请勿打扰」的置顶隐私屏，再输密码**，遮罩起不来就中止（不输入密码）；解锁成功后遮罩保持。默认 `relock_on_task_end: true`，这个 Agent 的 `agent/status` 变为 idle 时先关隐私屏再锁屏。
@@ -16,16 +16,21 @@ DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVau
 - 回锁按 Agent 记：自动解锁成功给发起该 `cua_run_code` 的 Agent 记一笔 pending；只有这个 Agent 的 `agent/status` 转 idle 才先关隐私屏再锁屏，别的 Agent 的 idle 不受影响。
 - CLI 兜底：`node bin/screen-guard.cjs <status|unlock|lock|privacy-on|privacy-off|privacy-status>`，输出一个 JSON，exit 0=ok。不经过 DSH 宿主，共用同一个 Keychain 条目。CLI 起的隐私遮罩 pid 存在 `os.tmpdir()/dsh-screen-guard-privacy.pid`，供下一次 CLI 命令查/收。
 
+## 人工接管（v0.4.0）
+
+- `human_handoff`：进入全局「人工接管中」状态；参数 `scene` 是开放字符串，第一个（现行唯一）场景值 `captcha`＝AI 解不了的复杂图形验证，`reason` 可选。进入时先关隐私屏、清掉全部 `taskRelock` pending（暂停任务结束回锁），并让 `cua_run_code` 的 pre-execute 闸门返回 `{kind:'deny', reason}`（`autoUnlockOnCua:false` 也挡不住它），其它改屏动作返回 `human_handoff_active`。`status` 的 `state` 为 `human_handoff`。
+- `human_resume`：用户说完成后调用。恢复接管前开着的隐私屏、恢复接管前的待回锁，并重新打开 `cua_run_code` 闸门。场景以后只加 `scene` 值，接口和状态机不再改。
+
 ## 文件
 
-- `index.js`：bundle 入口，`apply(ctx, config)` 把 `config.autoUnlockOnCua` 传给 `installScreenGuard(ctx)`。
+- `index.js`：bundle 入口，**静态 ESM import** 引 `src/screen-guard.cjs`（这样 DSH HMR 的 moduleGraph 才看得到依赖边，改代码后 `set_plugin(false→true)` 才能热重载；别改回 `createRequire`），`apply(ctx, config)` 把 `config.autoUnlockOnCua` 传给 `installScreenGuard(ctx)`。
 - `src/screen-guard.cjs`：参考实现（改自 WNLUO/dsh-mobile-plugin PR #119 的 `lib/mobile/screen-guard.js`，已加本地 defineTool 兼容层并修订说明）。
 - `cordis.patch.yml`：插入 `dsh-plugin-auto-unlock` 的 patch。
 - `bin/screen-guard.cjs`：CLI 兜底（六个子命令，不依赖 DSH）。
-- `package.json`：`@local/dsh-plugin-auto-unlock` 0.3.0，`engines.dsh: ^0.3.0-rc.3`，`bin.dsh-screen-guard`。
+- `package.json`：`@local/dsh-plugin-auto-unlock` 0.4.0，`engines.dsh: ^0.3.0-rc.3`，`bin.dsh-screen-guard`。
 - `locale/`：中英文显示元数据；`icon.svg`：插件图标。
-- `test/unlock-privacy.test.cjs` 和 `test/auto-unlock.test.cjs`：`node --test test/*.test.cjs` 单测，12/12。
+- `test/unlock-privacy.test.cjs`、`test/auto-unlock.test.cjs` 和 `test/human-handoff.test.cjs`：`node --test test/*.test.cjs` 单测，16/16。
 
 ## 状态
 
-v0.3.0：`cua_run_code` 的 `tools/pre-execute` 自动解锁钩子（锁屏才触发，`autoUnlockOnCua` 可关）；回锁按 Agent 记 pending；新增 `bin/screen-guard.cjs` CLI 六命令。单测 12/12。真机：`dsh_screen_guard lock` 后直接调 `cua_run_code` → `getCapabilities().sessionLocked === false`（自动隐私屏 + 自动解锁 + 本 Agent pending）；`node bin/screen-guard.cjs unlock` 从锁屏解锁、`privacy-status` 看到遮罩，`privacy-off` 收干净。v0.2.1：隐私屏改成蓝底＋居中白字大字「请勿打扰」。v0.2.0：`unlock` 默认自动先开隐私屏（`privacy_on_unlock: true`）；隐私屏启动失败则中止解锁。已单测＋真机实测：锁屏 → unlock 返回 `privacy_on`、`privacy_status` 为开。v0.1.0：显示元数据已补，已在本机 desktop profile 用 `plugin_manager` 的 `install_bundle` 试装（`include:dsh-plugin-auto-unlock`，enabled，fiberPhase active）。已实测全部 7 个动作：`status` / `privacy_status` / `privacy_on` / `privacy_off` / `enroll` / `lock` / `unlock`（真实锁屏→解锁成功）。真实 `agent/status` idle 的自动回锁未单独验证（单测覆盖）；无浏览器控制，Plugin Manager 页面渲染未验证；遮罩对截屏是否不可见仍未验。撤销已存密码：钥匙串访问里搜 `ai.dsh.screen-guard` 删除。
+v0.4.0：新增 `human_handoff` / `human_resume` 两个动作和「人工接管中」状态；第一个 `scene` 值 `captcha`，`scene` 是开放字符串。单测 16/16。真机已验（2026-12-17）：`human_handoff` → `status` 显示人工接管中 → `cua_run_code` 被 deny → `human_resume` 后恢复可跑；接管时隐私屏已关、待回锁暂停，`human_resume` 后两者恢复；`lock` → `cua_run_code` 仍自动解锁（`sessionLocked:false`、任务结束回锁已就绪）。v0.3.0：`cua_run_code` 的 `tools/pre-execute` 自动解锁钩子（锁屏才触发，`autoUnlockOnCua` 可关）；回锁按 Agent 记 pending；新增 `bin/screen-guard.cjs` CLI 六命令。单测 12/12。真机：`dsh_screen_guard lock` 后直接调 `cua_run_code` → `getCapabilities().sessionLocked === false`（自动隐私屏 + 自动解锁 + 本 Agent pending）；`node bin/screen-guard.cjs unlock` 从锁屏解锁、`privacy-status` 看到遮罩，`privacy-off` 收干净。v0.2.1：隐私屏改成蓝底＋居中白字大字「请勿打扰」。v0.2.0：`unlock` 默认自动先开隐私屏（`privacy_on_unlock: true`）；隐私屏启动失败则中止解锁。已单测＋真机实测：锁屏 → unlock 返回 `privacy_on`、`privacy_status` 为开。v0.1.0：显示元数据已补，已在本机 desktop profile 用 `plugin_manager` 的 `install_bundle` 试装（`include:dsh-plugin-auto-unlock`，enabled，fiberPhase active）。已实测全部 7 个动作：`status` / `privacy_status` / `privacy_on` / `privacy_off` / `enroll` / `lock` / `unlock`（真实锁屏→解锁成功）。真实 `agent/status` idle 的自动回锁未单独验证（单测覆盖）；无浏览器控制，Plugin Manager 页面渲染未验证；遮罩对截屏是否不可见仍未验。撤销已存密码：钥匙串访问里搜 `ai.dsh.screen-guard` 删除。

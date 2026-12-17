@@ -93,6 +93,17 @@ const privacyState = { child: null };
 // 无 agentId 的手工调用用空字符串当 key。
 const taskRelockState = { byAgent: new Map(), lastResult: null };
 const AUTO_UNLOCK_TOOL = 'cua_run_code';
+// v0.4.0 人工接管：一个与场景无关的暂停门。第一个明确场景是 captcha（AI 解不了的复杂图形验证），
+// scene 是开放字符串，以后新场景只加值，不改接口、不改状态机。
+const humanHandoffState = {
+  active: false,
+  scene: '',
+  reason: '',
+  agentId: null,
+  startedAt: null,
+  privacyBefore: false,
+  relockAgents: [],
+};
 
 const NOT_CONFIGURED_MESSAGE = '还没有配置屏幕密码（macOS 钥匙串的 ai.dsh.screen-guard 专用条目）。'
   + '请调用 dsh_screen_guard 的 enroll 动作（会在用户本人面前弹隐藏输入框，需要用户本人输入）：输入一次后存进这个专用条目，'
@@ -392,6 +403,101 @@ function markTaskRelockPending(deps = {}) {
   return state;
 }
 
+function humanHandoffStateFor(deps = {}) {
+  return deps.handoffState || humanHandoffState;
+}
+
+function humanHandoffStatus(deps = {}) {
+  const state = humanHandoffStateFor(deps);
+  return {
+    active: state.active === true,
+    scene: state.scene || '',
+    reason: state.reason || '',
+    agentId: state.agentId || null,
+    startedAt: state.startedAt || null,
+  };
+}
+
+function normalizeHumanHandoffScene(value) {
+  const text = String(value == null ? '' : value).trim();
+  return text ? text.slice(0, 80) : 'unspecified';
+}
+
+function humanHandoffDenyReason(deps = {}) {
+  const status = humanHandoffStatus(deps);
+  return `当前处于人工接管中（scene: ${status.scene || 'unspecified'}）。用户完成前不要调用 cua_run_code。`
+    + '请等用户说完成后，先调用 dsh_screen_guard 的 human_resume 动作。';
+}
+
+/**
+ * 进入人工接管：先把隐私屏关掉、把本机所有待执行的任务结束回锁暂停（免得 Agent 一 idle 就锁屏），
+ * 再亮出「人工接管中」这个全局状态。它期间 cua_run_code 的自动解锁闸门一律 deny。
+ */
+async function humanHandoff(deps = {}) {
+  const state = humanHandoffStateFor(deps);
+  const scene = normalizeHumanHandoffScene(deps.scene);
+  if (state.active === true) {
+    return {
+      action: 'human_handoff', ok: true, changed: false, state: 'human_handoff',
+      handoffActive: true, handoffScene: state.scene || scene, code: 'already_human_handoff',
+      message: `已经在人工接管中（场景：${state.scene || scene}）。请用户操作屏幕；用户说完成后，调用 dsh_screen_guard 的 human_resume 动作。`,
+    };
+  }
+  const privacyBefore = privacyOverlayAlive(privacyStateFor(deps).child);
+  const relockAgents = [...taskRelockEntriesFor(deps)]
+    .filter(([, record]) => record && record.pending === true)
+    .map(([key]) => key);
+  state.active = true;
+  state.scene = scene;
+  state.reason = String(deps.reason == null ? '' : deps.reason).slice(0, 500);
+  state.agentId = deps.agentId || null;
+  state.startedAt = Date.now();
+  state.privacyBefore = privacyBefore;
+  state.relockAgents = relockAgents;
+  clearTaskRelock(deps, { all: true });
+  let privacyResult = null;
+  if (privacyBefore) privacyResult = await privacyOff(deps);
+  const privacyNote = privacyBefore
+    ? (privacyResult && privacyResult.ok === false ? '隐私屏遮罩没关掉，请先手动关掉隐私屏。' : '隐私屏已关。')
+    : '隐私屏本来没开。';
+  return {
+    action: 'human_handoff', ok: true, changed: true, state: 'human_handoff',
+    handoffActive: true, handoffScene: scene, code: 'human_handoff',
+    message: `已进入人工接管（场景：${scene}）。${privacyNote}自动解锁和任务结束回锁已暂停。`
+      + '请让用户现在操作屏幕；用户说完成后，调用 dsh_screen_guard 的 human_resume 动作。',
+  };
+}
+
+/** 退出人工接管：恢复接管前的隐私屏，并恢复接管前挂着的任务结束回锁。 */
+async function humanResume(deps = {}) {
+  const state = humanHandoffStateFor(deps);
+  if (state.active !== true) {
+    return { action: 'human_resume', ok: false, changed: false, state: 'normal', handoffActive: false, code: 'no_human_handoff', message: '当前不在人工接管中。' };
+  }
+  const scene = state.scene || 'unspecified';
+  const privacyBefore = state.privacyBefore === true;
+  const relockAgents = Array.isArray(state.relockAgents) ? state.relockAgents.slice() : [];
+  state.active = false;
+  state.scene = '';
+  state.reason = '';
+  state.agentId = null;
+  state.startedAt = null;
+  state.privacyBefore = false;
+  state.relockAgents = [];
+  let coverResult = null;
+  if (privacyBefore) coverResult = await privacyOn(deps);
+  for (const id of relockAgents) markTaskRelockPending({ ...deps, agentId: id });
+  const privacyNote = privacyBefore
+    ? (coverResult && coverResult.ok === false ? '隐私屏没恢复（' + (coverResult.message || coverResult.code || '未知原因') + '）。' : '隐私屏已恢复。')
+    : '';
+  return {
+    action: 'human_resume', ok: true, changed: true, state: 'normal', handoffActive: false,
+    handoffScene: scene, code: 'human_resumed', relockPending: relockAgents.length > 0,
+    message: `已退出人工接管（场景：${scene}）并恢复自动解锁闸门。${privacyNote}`
+      + (relockAgents.length > 0 ? '接管前的任务结束回锁也已恢复。' : '') + '可以继续原任务了。',
+  };
+}
+
 /**
  * 任务结束回锁：只在同一个 Agent 的一轮走到 idle（答完、退出或被中止）时兑现一次。
  * 没挂 pending 就什么都不做；先关隐私屏，再 lockScreen。没有计时器，任务多久都没关系。
@@ -435,6 +541,7 @@ async function relockOnTaskEnd(deps = {}) {
 /** agent/status 事件处理：只对「解锁时那个 Agent」的 idle 生效。返回 Promise 或 null。 */
 function onAgentStatusForRelock(payload, deps = {}) {
   if (!payload || payload.status !== 'idle' || !payload.agent || !payload.agent.id) return null;
+  if (humanHandoffStateFor(deps).active === true) return null;
   const id = payload.agent?.id;
   if (!taskRelockStatus({ ...deps, agentId: id }).pending) return null;
   return relockOnTaskEnd({ ...deps, agentId: id });
@@ -474,8 +581,10 @@ function createAutoUnlockGate(deps = {}) {
   }
 
   return async function autoUnlockGate(exec, next) {
-    if (!exec || exec.name !== AUTO_UNLOCK_TOOL || deps.autoUnlockOnCua === false) return next();
+    if (!exec || exec.name !== AUTO_UNLOCK_TOOL) return next();
     if (exec.signal && exec.signal.aborted) return { kind: 'cancel' };
+    if (humanHandoffStateFor(deps).active === true) return { kind: 'deny', reason: humanHandoffDenyReason(deps) };
+    if (deps.autoUnlockOnCua === false) return next();
 
     let result = null;
     try {
@@ -512,10 +621,18 @@ async function screenGuardStatus(deps = {}) {
   if (platform !== 'darwin') {
     return { action: 'status', ok: true, changed: false, state: 'unsupported', configured: false, code: 'unsupported_platform', message: 'dsh_screen_guard 目前只支持 macOS。' };
   }
-  const state = await getScreenState(deps);
+  const handoff = humanHandoffStatus(deps);
   const configured = (await readScreenPassword(deps)) !== null;
+  if (handoff.active) {
+    return {
+      action: 'status', ok: true, changed: false, state: 'human_handoff', configured,
+      handoffActive: true, handoffScene: handoff.scene, code: 'human_handoff',
+      message: `当前处于人工接管中（场景：${handoff.scene || 'unspecified'}）。请用户操作屏幕；用户说完成后，调用 dsh_screen_guard 的 human_resume 动作。`,
+    };
+  }
+  const state = await getScreenState(deps);
   if (!state || state.locked === null) {
-    return { action: 'status', ok: true, changed: false, state: 'unknown', configured, code: 'state_unknown', message: '读不到 macOS 当前控制台会话的锁屏状态；先按 computer-use 的提示确认桌面可用。' };
+    return { action: 'status', ok: true, changed: false, state: 'unknown', configured, handoffActive: false, handoffScene: '', code: 'state_unknown', message: '读不到 macOS 当前控制台会话的锁屏状态；先按 computer-use 的提示确认桌面可用。' };
   }
   const locked = state.locked === true;
   const relockPending = taskRelockStatus(deps).pending;
@@ -525,6 +642,8 @@ async function screenGuardStatus(deps = {}) {
     changed: false,
     state: locked ? 'locked' : 'unlocked',
     configured,
+    handoffActive: false,
+    handoffScene: '',
     code: locked ? (configured ? 'locked_configured' : 'locked_not_configured') : 'unlocked',
     relockPending,
     message: locked
@@ -665,13 +784,22 @@ function registerScreenGuardTool(ctx, deps = {}) {
       + 'The user must first set it up with action enroll: a local hidden-answer dialog asks them once and stores the screen password (via stdin) in the dedicated macOS Keychain item ai.dsh.screen-guard; every later unlock reads it and types automatically. This tool never accepts or returns a password. '
       + 'Actions: status reports locked/unlocked and whether configured; enroll asks the user locally, once, for the screen password (never pass a password as an argument); unlock covers every display with a blue privacy overlay showing 请勿打扰 by default, then wakes the display, types the saved password at the macOS lock screen and verifies the state again; lock locks the screen again after you finish. '
       + 'privacy_on covers every display with a local always-on-top blue AppKit overlay showing 请勿打扰 (screen-capture invisibility has not been verified), privacy_status reports whether that overlay is on, and privacy_off removes it. '
+      + 'human_handoff enters the generic human-takeover state for a task you cannot finish: the first defined scene is captcha (a complex graphical verification the Agent cannot solve). It turns the privacy overlay off, pauses task-end relock, and blocks cua_run_code with a deny until human_resume. scene is an open string; add new scene values later without changing this interface. human_resume, called after the user says they are done, restores the privacy overlay and the pre-handoff task-end relock and re-opens the gate. '
       + 'After unlock, read a fresh computer-use state before UI actions. If relock_on_task_end is true (the default), a pending task-end re-lock is remembered for this Agent: when its agent/status becomes idle (the turn finishes or exits), it first removes the privacy overlay and then locks the screen. There is no countdown or time limit. Call lock at any time to re-lock immediately. If unlock fails after raising the overlay, it removes the overlay it raised. Call privacy_off before handing the screen back.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['status', 'enroll', 'unlock', 'lock', 'privacy_on', 'privacy_off', 'privacy_status'],
-        description: 'status: report whether the macOS console session is locked and whether a password is configured. enroll: show a local hidden-answer dialog so the user can enter their screen password once; it is stored in the dedicated ai.dsh.screen-guard Keychain item for automatic use later (never pass a password as an argument). unlock: one-shot unlock. lock: send the lock-screen shortcut when finished. privacy_on / privacy_off: add or remove the blue privacy overlay showing 请勿打扰 on every display. privacy_status: report whether the overlay is on.',
+        enum: ['status', 'enroll', 'unlock', 'lock', 'privacy_on', 'privacy_off', 'privacy_status', 'human_handoff', 'human_resume'],
+        description: 'status: report whether the macOS console session is locked and whether a password is configured. enroll: show a local hidden-answer dialog so the user can enter their screen password once; it is stored in the dedicated ai.dsh.screen-guard Keychain item for automatic use later (never pass a password as an argument). unlock: one-shot unlock. lock: send the lock-screen shortcut when finished. privacy_on / privacy_off: add or remove the blue privacy overlay showing 请勿打扰 on every display. privacy_status: report whether the overlay is on. human_handoff: enter the generic human-takeover state for a blocked task (first defined scene: captcha); human_resume: call after the user says they are done to leave it and restore the gate.',
+      },
+      scene: {
+        type: 'string',
+        description: 'human_handoff only: open-ended scene name for the blocker. First defined value: captcha = a complex graphical verification the Agent cannot solve. New scenes add new values; the interface does not change.',
+      },
+      reason: {
+        type: 'string',
+        description: 'human_handoff only: optional short free-text note shown to the user about why it is blocked.',
       },
       relock_on_task_end: {
         type: 'boolean',
@@ -698,6 +826,8 @@ function registerScreenGuardTool(ctx, deps = {}) {
           message: { type: 'string' },
           relockPending: { type: 'boolean' },
           privacy: { type: 'string' },
+          handoffActive: { type: 'boolean' },
+          handoffScene: { type: 'string' },
         },
       },
       render: (_args, value) => [{ type: 'text', text: String(value?.message || value?.code || 'dsh_screen_guard') }],
@@ -705,13 +835,19 @@ function registerScreenGuardTool(ctx, deps = {}) {
     execute: async (args = {}, exec = {}) => {
       const callDeps = { ...deps, agentId: exec?.agent?.id || deps.agentId || null };
       if (args.action === 'status') return screenGuardStatus(callDeps);
+      const handoff = humanHandoffStateFor(callDeps);
+      if (handoff.active === true && args.action !== 'status' && args.action !== 'privacy_status' && args.action !== 'human_handoff' && args.action !== 'human_resume') {
+        return { action: String(args.action || ''), ok: false, changed: false, state: 'human_handoff', handoffActive: true, handoffScene: handoff.scene || '', code: 'human_handoff_active', message: humanHandoffDenyReason(callDeps) };
+      }
+      if (args.action === 'human_handoff') return humanHandoff({ ...callDeps, scene: args.scene, reason: args.reason });
+      if (args.action === 'human_resume') return humanResume(callDeps);
       if (args.action === 'enroll') return enrollScreenPassword(callDeps);
       if (args.action === 'unlock') return unlockScreen({ ...callDeps, relockOnTaskEnd: args.relock_on_task_end !== false, privacyOnUnlock: args.privacy_on_unlock !== false });
       if (args.action === 'lock') return lockScreen(callDeps);
       if (args.action === 'privacy_on') return privacyOn(callDeps);
       if (args.action === 'privacy_off') return privacyOff(callDeps);
       if (args.action === 'privacy_status') return privacyStatus(callDeps);
-      return { action: String(args.action || ''), ok: false, changed: false, state: 'unknown', code: 'invalid_action', message: 'action 必须是 status、enroll、unlock、lock、privacy_on、privacy_off 或 privacy_status。' };
+      return { action: String(args.action || ''), ok: false, changed: false, state: 'unknown', code: 'invalid_action', message: 'action 必须是 status、enroll、unlock、lock、privacy_on、privacy_off、privacy_status、human_handoff 或 human_resume。' };
     },
   }));
 }
@@ -737,10 +873,16 @@ module.exports = {
   createAutoUnlockGate,
   enrollScreenPassword,
   getScreenState,
+  humanHandoff,
+  humanHandoffDenyReason,
+  humanHandoffStateFor,
+  humanHandoffStatus,
+  humanResume,
   installAutoUnlock,
   installScreenGuard,
   installTaskEndRelock,
   lockScreen,
+  markTaskRelockPending,
   onAgentStatusForRelock,
   parseScreenState,
   privacyOff,
