@@ -98,20 +98,21 @@ const privacyState = { child: null };
 // 无 agentId 的手工调用用空字符串当 key。
 const taskRelockState = { byAgent: new Map(), lastResult: null };
 const AUTO_UNLOCK_TOOL = 'cua_run_code';
-const DEFAULT_HUMAN_TAKEOVER_HOTKEY = 'Control+Escape';
-const HUMAN_TAKEOVER_SCENE = 'hotkey';
-const HOTKEY_READY_PREFIX = 'DSH_HOTKEY_READY';
-const HOTKEY_PRESSED_LINE = 'DSH_HOTKEY_PRESSED';
-const HOTKEY_START_TIMEOUT_MS = 5000;
-const HOTKEY_COMPILE_TIMEOUT_MS = 120000;
-const humanHotkeyState = {
+const ESCAPE_TAKEOVER_SCENE = 'escape';
+const ESCAPE_MONITOR_READY_PREFIX = 'DSH_ESCAPE_MONITOR_READY';
+const ESCAPE_KEY_LINE = 'DSH_ESCAPE_KEY';
+const ESCAPE_DOUBLE_TAP_MS = 1500;
+const ESCAPE_MONITOR_START_TIMEOUT_MS = 5000;
+const ESCAPE_MONITOR_COMPILE_TIMEOUT_MS = 120000;
+const escapeMonitorState = {
   status: 'idle',
-  accelerator: '',
   message: '',
   child: null,
-  lastPressedAt: null,
+  lastEscapeAt: 0,
+  lastTriggerAt: null,
+  triggerCount: 0,
+  busy: false,
   lastResult: '',
-  pressCount: 0,
 };
 // v0.4.0 人工接管：一个与场景无关的暂停门。第一个明确场景是 captcha（AI 解不了的复杂图形验证），
 // scene 是开放字符串，以后新场景只加值，不改接口、不改状态机。
@@ -502,162 +503,119 @@ function humanHandoffStatus(deps = {}) {
   };
 }
 
-const HUMAN_HOTKEY_MODIFIERS = Object.freeze({
-  control: 4096,
-  ctrl: 4096,
-  option: 2048,
-  alt: 2048,
-  shift: 512,
-  command: 256,
-  cmd: 256,
-});
-// macOS Carbon 虚拟键码（Events.h）。字母按 ANSI 键盘位置，不是字母顺序。
-const HUMAN_HOTKEY_KEY_CODES = Object.freeze({
-  escape: 53, esc: 53, tab: 48, space: 49, return: 36, enter: 36, delete: 51, backspace: 51,
-  arrowleft: 123, left: 123, arrowright: 124, right: 124, arrowdown: 125, down: 125,
-  arrowup: 126, up: 126, home: 115, end: 119, pageup: 116, pagedown: 121,
-  f1: 122, f2: 120, f3: 99, f4: 118, f5: 96, f6: 97, f7: 98, f8: 100, f9: 101,
-  f10: 109, f11: 103, f12: 111,
-  a: 0, s: 1, d: 2, f: 3, h: 4, g: 5, z: 6, x: 7, c: 8, v: 9, b: 11, q: 12,
-  w: 13, e: 14, r: 15, y: 16, t: 17, o: 31, u: 32, i: 34, p: 35, l: 37, j: 38,
-  k: 40, n: 45, m: 46, 1: 18, 2: 19, 3: 20, 4: 21, 5: 23, 6: 22, 7: 26, 8: 28,
-  9: 25, 0: 29, minus: 27, '-': 27, '=': 24, equal: 24, '[': 33, ']': 30,
-  '\\': 42, ';': 41, "'": 39, ',': 43, '.': 47, '/': 44, '`': 50,
-});
-
-function humanHotkeyStateFor(deps = {}) {
-  return deps.hotkeyState || humanHotkeyState;
+function escapeMonitorStateFor(deps = {}) {
+  return deps.escapeMonitorState || escapeMonitorState;
 }
 
-function humanTakeoverHotkeySpec(deps = {}) {
-  const raw = deps.humanTakeoverHotkey;
-  if (raw === undefined) return DEFAULT_HUMAN_TAKEOVER_HOTKEY;
-  if (raw === null) return '';
-  return String(raw).trim();
+function escapeMonitorStatus(deps = {}) {
+  const state = escapeMonitorStateFor(deps);
+  const status = state.status || 'idle';
+  return { status, registered: status === 'registered', message: state.message || '' };
 }
 
-/** 把 `Control+Escape` 这类的配置解析成 Carbon 的 keyCode + modifiers。 */
-function parseHumanTakeoverHotkey(accelerator) {
-  const text = String(accelerator == null ? '' : accelerator).trim();
-  if (!text) {
-    return { ok: false, code: 'hotkey_empty', message: '未配置人工接管热键（humanTakeoverHotkey 为空）。' };
+/**
+ * 隐私屏开着时连按两下 Esc 的第二个 keydown：先锁屏并确认锁上，才撤隐私屏、进入人工接管。
+ * 顺序颠倒会闪一下桌面；锁不上就什么都不撤。锁屏成功前先记住待回锁的 Agent，humanResume 时可恢复。
+ */
+async function handleEscapeTakeover(deps = {}) {
+  const handoffState = humanHandoffStateFor(deps);
+  const state = escapeMonitorStateFor(deps);
+  if (handoffState.active === true) {
+    return { action: 'escape_takeover', ok: false, changed: false, state: 'human_handoff', code: 'already_human_handoff', handoffActive: true, handoffScene: handoffState.scene || '', message: '已经在人工接管中，不需要再次双 Esc。' };
   }
-  let modifiers = 0;
-  let keyCode = null;
-  for (const rawToken of text.split('+')) {
-    const token = rawToken.trim();
-    if (!token) continue;
-    const lower = token.toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(HUMAN_HOTKEY_MODIFIERS, lower)) {
-      modifiers |= HUMAN_HOTKEY_MODIFIERS[lower];
-      continue;
-    }
-    if (!Object.prototype.hasOwnProperty.call(HUMAN_HOTKEY_KEY_CODES, lower)) {
-      return { ok: false, code: 'invalid_hotkey', message: `无法识别人工接管热键里的键名：${token}` };
-    }
-    if (keyCode !== null) {
-      return { ok: false, code: 'invalid_hotkey', message: '人工接管热键只能包含一个主键。' };
-    }
-    keyCode = HUMAN_HOTKEY_KEY_CODES[lower];
+  if (!privacyOverlayOn(deps)) {
+    state.lastResult = 'privacy_not_on';
+    return { action: 'escape_takeover', ok: false, changed: false, state: 'normal', code: 'privacy_not_on', message: '隐私屏没开着，双 Esc 不触发；普通 Esc 不受影响。' };
   }
-  if (keyCode === null) {
-    return { ok: false, code: 'invalid_hotkey', message: '人工接管热键缺少主键（例：Control+Escape）。' };
+  const relockAgents = [...taskRelockEntriesFor(deps)]
+    .filter(([, record]) => record && record.pending === true)
+    .map(([key]) => key);
+  const locked = await lockScreen(deps);
+  if (!locked.ok) {
+    state.lastResult = 'lock_failed';
+    return { ...locked, action: 'escape_takeover', code: 'escape_lock_failed', message: `按了两次 Esc，但锁屏没发出去：${locked.message}` };
   }
-  if ((modifiers & (4096 | 2048 | 256)) === 0) {
-    return { ok: false, code: 'invalid_hotkey', message: '人工接管热键至少要带 Control、Option 或 Command 之一，避免抢走普通按键。' };
+  const sleep = deps.sleep || ((ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)));
+  const attempts = deps.pollAttempts || POLL_ATTEMPTS;
+  const interval = deps.pollIntervalMs == null ? POLL_INTERVAL_MS : deps.pollIntervalMs;
+  let after = null;
+  let verified = false;
+  for (let i = 0; i < attempts; i += 1) {
+    await sleep(interval);
+    try { after = await getScreenState(deps); } catch { after = null; }
+    if (after && after.locked === true) { verified = true; break; }
   }
-  return { ok: true, keyCode, modifiers };
+  if (!verified) {
+    state.lastResult = 'lock_unverified';
+    return { action: 'escape_takeover', ok: false, changed: false, state: 'unknown', code: 'escape_lock_unverified', message: '已按两次 Esc 并发送锁屏快捷键，但没确认到锁屏；为防偷看，隐私屏没撤。' };
+  }
+  const result = await humanHandoff({ ...deps, agentId: null, scene: ESCAPE_TAKEOVER_SCENE, reason: 'double_escape' });
+  if (result && result.handoffActive === true) {
+    handoffState.relockAgents = relockAgents;
+    state.lastResult = 'escape_takeover';
+    return { ...result, action: 'escape_takeover', code: 'escape_takeover', message: `已锁屏并退出隐私屏，进入人工接管（场景：${ESCAPE_TAKEOVER_SCENE}）。主人自己输密码解锁；误触就停在锁屏。` };
+  }
+  state.lastResult = 'handoff_failed';
+  return { action: 'escape_takeover', ok: false, changed: false, state: 'unknown', code: 'escape_handoff_failed', message: '已锁屏，但进入人工接管失败。' };
 }
 
-function humanHotkeyStatus(deps = {}) {
-  const state = humanHotkeyStateFor(deps);
-  const accelerator = humanTakeoverHotkeySpec(deps);
-  const enabled = accelerator !== '';
-  const status = enabled ? (state.status || 'idle') : 'disabled';
-  return {
-    enabled,
-    accelerator,
-    status,
-    registered: status === 'registered',
-    message: state.message || '',
-    lastPressedAt: state.lastPressedAt || null,
-  };
-}
-
-/** 用户按下全局人工接管热键：不在接管中 → human_handoff；已在接管中 → human_resume。 */
-async function handleHumanTakeoverHotkeyPress(deps = {}) {
-  const state = humanHotkeyStateFor(deps);
-  state.lastPressedAt = Date.now();
-  state.pressCount = (state.pressCount || 0) + 1;
-  try {
-    const active = humanHandoffStateFor(deps).active === true;
-    const result = active
-      ? await humanResume(deps)
-      : await humanHandoff({ ...deps, agentId: null, scene: HUMAN_TAKEOVER_SCENE, reason: 'user_hotkey' });
-    state.lastResult = result && result.code ? String(result.code) : '';
-    return result;
-  } catch (error) {
-    state.lastResult = 'hotkey_error';
-    state.message = `人工接管热键处理失败：${String(error?.message || error).slice(0, 300)}`;
-    return null;
+/** 每次 Esc keydown 都进这里：只有隐私屏开着才计时，1.5 秒内第二下触发接管。 */
+async function handleEscapeMonitorKey(deps = {}, now = Date.now()) {
+  const state = escapeMonitorStateFor(deps);
+  if (!privacyOverlayOn(deps)) {
+    state.lastEscapeAt = 0;
+    return { triggered: false };
   }
+  const gap = deps.escapeDoubleTapMs || ESCAPE_DOUBLE_TAP_MS;
+  if (state.lastEscapeAt && now - state.lastEscapeAt <= gap) {
+    state.lastEscapeAt = 0;
+    if (state.busy) return { triggered: false };
+    state.triggerCount = (state.triggerCount || 0) + 1;
+    state.lastTriggerAt = now;
+    state.busy = true;
+    try { return await handleEscapeTakeover(deps); } finally { state.busy = false; }
+  }
+  state.lastEscapeAt = now;
+  return { triggered: false };
 }
 
-async function resolveHumanHotkeyHelperBinary(deps = {}) {
-  if (deps.hotkeyHelperBinary) return deps.hotkeyHelperBinary;
-  const source = deps.hotkeyHelperSource || path.join(__dirname, 'human-takeover-hotkey.swift');
+async function resolveEscapeMonitorHelperBinary(deps = {}) {
+  if (deps.escapeMonitorBinary) return deps.escapeMonitorBinary;
+  const source = deps.escapeMonitorSource || path.join(__dirname, 'privacy-escape-monitor.swift');
   const info = fs.statSync(source);
   const hash = crypto.createHash('sha1')
     .update(`${source}:${info.size}:${info.mtimeMs}:${process.arch}`)
     .digest('hex')
     .slice(0, 16);
-  const binary = path.join(os.tmpdir(), `dsh-screen-guard-hotkey-${hash}`);
+  const binary = path.join(os.tmpdir(), `dsh-screen-guard-escape-${hash}`);
   if (!fs.existsSync(binary)) {
     const run = deps.run || runProcess;
-    const built = await run(MAC_SWIFTC, ['-O', source, '-o', binary], { timeoutMs: HOTKEY_COMPILE_TIMEOUT_MS });
-    if (built.code !== 0) {
-      throw new Error(`swiftc exit ${built.code}: ${String(built.stderr || built.stdout || '').slice(0, 300)}`);
-    }
+    const built = await run(MAC_SWIFTC, ['-O', source, '-o', binary], { timeoutMs: ESCAPE_MONITOR_COMPILE_TIMEOUT_MS });
+    if (built.code !== 0) throw new Error(`swiftc exit ${built.code}: ${String(built.stderr || built.stdout || '').slice(0, 300)}`);
   }
   return binary;
 }
 
-/**
- * 启动 macOS 全局热键 helper（Carbon RegisterEventHotKey：不需要辅助功能权限，也不把按键传给前台 App）。
- * helper 第一行 DSH_HOTKEY_READY 才算注册成功；之后每行 DSH_HOTKEY_PRESSED 就是用户按了。
- */
-async function startHumanTakeoverHotkey(deps = {}) {
-  const state = humanHotkeyStateFor(deps);
-  const accelerator = humanTakeoverHotkeySpec(deps);
-  state.accelerator = accelerator;
-  if (!accelerator) {
-    state.status = 'disabled';
-    state.message = '人工接管热键已关闭（humanTakeoverHotkey 为空）。';
-    return false;
-  }
-  const parsed = parseHumanTakeoverHotkey(accelerator);
-  if (!parsed.ok) {
-    state.status = 'invalid';
-    state.message = parsed.message;
-    return false;
-  }
+/** 常驻的全局 Esc 监听 helper（NSEvent 全局监听，只被动收到，不吞按键）。 */
+async function startEscapeTakeoverMonitor(deps = {}) {
+  const state = escapeMonitorStateFor(deps);
   if (state.status === 'registered' && state.child) return true;
   state.status = 'starting';
-  state.message = `正在注册人工接管热键 ${accelerator}...`;
+  state.message = '正在启动隐私屏双 Esc 接管监听...';
   let binary;
   try {
-    binary = await (deps.resolveHotkeyHelper || resolveHumanHotkeyHelperBinary)(deps);
+    binary = await (deps.resolveEscapeMonitor || resolveEscapeMonitorHelperBinary)(deps);
   } catch (error) {
     state.status = 'unavailable';
-    state.message = `人工接管热键不可用：${String(error?.message || error).slice(0, 300)}`;
+    state.message = `隐私屏双 Esc 监听不可用：${String(error?.message || error).slice(0, 300)}`;
     return false;
   }
   let child;
   try {
-    child = (deps.spawnHotkeyHelper || spawn)(binary, [String(parsed.keyCode), String(parsed.modifiers)], { stdio: ['ignore', 'pipe', 'pipe'] });
+    child = (deps.spawnEscapeMonitor || spawn)(binary, [], { stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (error) {
     state.status = 'unavailable';
-    state.message = `人工接管热键不可用：${String(error?.message || error).slice(0, 300)}`;
+    state.message = `隐私屏双 Esc 监听不可用：${String(error?.message || error).slice(0, 300)}`;
     return false;
   }
   state.child = child;
@@ -670,9 +628,9 @@ async function startHumanTakeoverHotkey(deps = {}) {
       resolved = true;
       try { child.kill('SIGTERM'); } catch { /* 已退出 */ }
       state.status = 'unavailable';
-      state.message = '人工接管热键 helper 启动超时。';
+      state.message = '隐私屏双 Esc 监听启动超时。';
       resolve(false);
-    }, deps.hotkeyStartTimeoutMs || HOTKEY_START_TIMEOUT_MS);
+    }, deps.escapeMonitorStartTimeoutMs || ESCAPE_MONITOR_START_TIMEOUT_MS);
     const fail = (message) => {
       if (resolved) return;
       resolved = true;
@@ -683,16 +641,16 @@ async function startHumanTakeoverHotkey(deps = {}) {
     };
     const onLine = (line) => {
       const text = line.trim();
-      if (text.startsWith(HOTKEY_READY_PREFIX)) {
+      if (text.startsWith(ESCAPE_MONITOR_READY_PREFIX)) {
         if (resolved) return;
         resolved = true;
         clearTimeout(timeout);
         state.status = 'registered';
-        state.message = `人工接管热键已注册：${accelerator}。按一下进入人工接管，再按一下恢复。`;
+        state.message = '隐私屏期间连按两下 Esc：立刻锁屏并进入人工接管。';
         resolve(true);
         return;
       }
-      if (text === HOTKEY_PRESSED_LINE) handleHumanTakeoverHotkeyPress(deps).catch(() => {});
+      if (text === ESCAPE_KEY_LINE) handleEscapeMonitorKey(deps).catch(() => {});
     };
     if (child.stdout) {
       child.stdout.on('data', (chunk) => {
@@ -703,46 +661,40 @@ async function startHumanTakeoverHotkey(deps = {}) {
         }
       });
     }
-    if (child.stderr) {
-      child.stderr.on('data', (chunk) => { stderrText = (stderrText + String(chunk)).slice(-1000); });
-    }
+    if (child.stderr) child.stderr.on('data', (chunk) => { stderrText = (stderrText + String(chunk)).slice(-1000); });
     if (typeof child.once === 'function') {
-      child.once('error', (error) => fail(`人工接管热键不可用：${String(error?.message || error).slice(0, 300)}`));
+      child.once('error', (error) => fail(`隐私屏双 Esc 监听不可用：${String(error?.message || error).slice(0, 300)}`));
       child.once('exit', (code, signal) => {
         if (state.child === child) state.child = null;
-        if (!resolved) fail(`人工接管热键 helper 退出（code ${code}${signal ? ', signal ' + signal : ''}）${stderrText ? ': ' + stderrText.trim().slice(0, 250) : ''}`);
-        else if (state.status === 'registered') {
-          state.status = 'stopped';
-          state.message = '人工接管热键已停止。';
-        }
+        if (!resolved) fail(`隐私屏双 Esc 监听 helper 退出（code ${code}${signal ? ', signal ' + signal : ''}）${stderrText ? ': ' + stderrText.trim().slice(0, 250) : ''}`);
+        else if (state.status === 'registered') { state.status = 'stopped'; state.message = '隐私屏双 Esc 监听已停止。'; }
       });
     }
   });
 }
 
-function stopHumanTakeoverHotkey(deps = {}) {
-  const state = humanHotkeyStateFor(deps);
+function stopEscapeTakeoverMonitor(deps = {}) {
+  const state = escapeMonitorStateFor(deps);
   if (state.child) {
     try { state.child.kill('SIGTERM'); } catch { /* 已退出 */ }
     state.child = null;
   }
   if (state.status === 'registered' || state.status === 'starting') {
     state.status = 'stopped';
-    state.message = '人工接管热键已停止。';
+    state.message = '隐私屏双 Esc 监听已停止。';
   }
 }
 
-/** 把热键进程挂到 DSH 插件上下文的生命周期上；重载时由 ctx.effect 的 cleanup 杀掉旧 helper。 */
-function installHumanTakeoverHotkey(ctx, deps = {}) {
+function installEscapeTakeoverMonitor(ctx, deps = {}) {
   if (!ctx) return () => {};
   const start = () => {
-    const runStart = deps.startHumanHotkey || startHumanTakeoverHotkey;
+    const runStart = deps.startEscapeMonitor || startEscapeTakeoverMonitor;
     try {
       const pending = runStart(deps);
       if (pending && typeof pending.catch === 'function') pending.catch(() => {});
-    } catch { /* 热键失败不能影响宿主 */ }
+    } catch { /* 监听失败不能影响宿主 */ }
   };
-  const stop = () => stopHumanTakeoverHotkey(deps);
+  const stop = () => stopEscapeTakeoverMonitor(deps);
   if (typeof ctx.effect === 'function') {
     try {
       const dispose = ctx.effect(() => {
@@ -960,28 +912,27 @@ async function screenGuardStatus(deps = {}) {
     return { action: 'status', ok: true, changed: false, state: 'unsupported', configured: false, code: 'unsupported_platform', message: 'dsh_screen_guard 目前只支持 macOS。' };
   }
   const handoff = humanHandoffStatus(deps);
-  const hotkey = humanHotkeyStatus(deps);
-  const hotkeyFields = {
-    hotkeyRegistered: hotkey.registered,
-    hotkey: hotkey.accelerator,
-    hotkeyStatus: hotkey.status,
-    hotkeyMessage: hotkey.message,
+  const escapeMonitor = escapeMonitorStatus(deps);
+  const escapeFields = {
+    escapeMonitorStatus: escapeMonitor.status,
+    escapeMonitorRegistered: escapeMonitor.registered,
+    escapeMonitorMessage: escapeMonitor.message,
   };
-  const hotkeyNote = hotkey.status === 'registered'
-    ? ` 人工接管热键：${hotkey.accelerator}（按一下进入人工接管，再按一下恢复）。`
-    : (hotkey.status === 'unavailable' || hotkey.status === 'invalid' ? ` 人工接管热键未生效：${hotkey.message}` : '');
+  const escapeNote = escapeMonitor.status === 'registered'
+    ? ' 隐私屏期间连按两下 Esc：立刻锁屏并进入人工接管。'
+    : (escapeMonitor.status === 'unavailable' ? ` 隐私屏双 Esc 监听未生效：${escapeMonitor.message}` : '');
   const configured = (await readScreenPassword(deps)) !== null;
   if (handoff.active) {
     return {
       action: 'status', ok: true, changed: false, state: 'human_handoff', configured,
       handoffActive: true, handoffScene: handoff.scene, code: 'human_handoff',
-      ...hotkeyFields,
-      message: `当前处于人工接管中（场景：${handoff.scene || 'unspecified'}）。请用户操作屏幕；用户说完成后，调用 dsh_screen_guard 的 human_resume 动作。${hotkeyNote}`,
+      ...escapeFields,
+      message: `当前处于人工接管中（场景：${handoff.scene || 'unspecified'}）。请用户操作屏幕；用户说完成后，调用 dsh_screen_guard 的 human_resume 动作。${escapeNote}`,
     };
   }
   const state = await getScreenState(deps);
   if (!state || state.locked === null) {
-    return { action: 'status', ok: true, changed: false, state: 'unknown', configured, handoffActive: false, handoffScene: '', code: 'state_unknown', ...hotkeyFields, message: `读不到 macOS 当前控制台会话的锁屏状态；先按 computer-use 的提示确认桌面可用。${hotkeyNote}` };
+    return { action: 'status', ok: true, changed: false, state: 'unknown', configured, handoffActive: false, handoffScene: '', code: 'state_unknown', ...escapeFields, message: `读不到 macOS 当前控制台会话的锁屏状态；先按 computer-use 的提示确认桌面可用。${escapeNote}` };
   }
   const locked = state.locked === true;
   const relockPending = taskRelockStatus(deps).pending;
@@ -993,13 +944,13 @@ async function screenGuardStatus(deps = {}) {
     configured,
     handoffActive: false,
     handoffScene: '',
-    ...hotkeyFields,
+    ...escapeFields,
     code: locked ? (configured ? 'locked_configured' : 'locked_not_configured') : 'unlocked',
     relockPending,
     message: locked
       ? (configured ? '屏幕已锁，已配置一键解锁；可调用 dsh_screen_guard 的 unlock 动作。' : NOT_CONFIGURED_MESSAGE)
       : (configured ? '屏幕当前未锁定；已配置屏幕密码。' : '屏幕当前未锁定；还没有配置屏幕密码。')
-        + (relockPending ? '任务结束回锁已就绪。' : '') + hotkeyNote,
+        + (relockPending ? '任务结束回锁已就绪。' : '') + escapeNote,
   };
 }
 
@@ -1135,7 +1086,7 @@ function registerScreenGuardTool(ctx, deps = {}) {
       + 'Actions: status reports locked/unlocked and whether configured; enroll asks the user locally, once, for the screen password (never pass a password as an argument); unlock covers every display with a blue privacy overlay showing 请勿打扰 by default, then wakes the display, types the saved password at the macOS lock screen and verifies the state again; lock locks the screen again after you finish. '
       + 'privacy_on covers every display with a local always-on-top blue AppKit overlay showing 请勿打扰 (screen-capture invisibility has not been verified), privacy_status reports whether that overlay is on, and privacy_off removes it. '
       + 'human_handoff enters the generic human-takeover state for a task you cannot finish: the first defined scene is captcha (a complex graphical verification the Agent cannot solve). It turns the privacy overlay off, pauses task-end relock, and blocks cua_run_code with a deny until human_resume. scene is an open string; add new scene values later without changing this interface. human_resume, called after the user says they are done, restores the privacy overlay and the pre-handoff task-end relock and re-opens the gate. '
-      + 'A user-configured global hotkey (default Control+Escape; set humanTakeoverHotkey to an empty string to disable) toggles the same human-takeover state: first press enters with scene hotkey, next press calls human_resume. status reports hotkeyRegistered and hotkeyStatus. '
+      + 'Privacy-screen double Esc: while the blue privacy overlay is on, two Esc presses within 1.5 seconds lock the screen first (verified), then remove the overlay and enter the human-takeover state with scene escape. It is a passive global key monitor and does not consume Esc. status reports escapeMonitorStatus. '
       + 'After unlock, read a fresh computer-use state before UI actions. If relock_on_task_end is true (the default), a pending task-end re-lock is remembered for this Agent: when its agent/status becomes idle (the turn finishes or exits), it first removes the privacy overlay and then locks the screen. There is no countdown or time limit. Call lock at any time to re-lock immediately. If unlock fails after raising the overlay, it removes the overlay it raised. Call privacy_off before handing the screen back.',
     parameters: {
       action: {
@@ -1179,10 +1130,9 @@ function registerScreenGuardTool(ctx, deps = {}) {
           privacy: { type: 'string' },
           handoffActive: { type: 'boolean' },
           handoffScene: { type: 'string' },
-          hotkeyRegistered: { type: 'boolean' },
-          hotkey: { type: 'string' },
-          hotkeyStatus: { type: 'string' },
-          hotkeyMessage: { type: 'string' },
+          escapeMonitorStatus: { type: 'string' },
+          escapeMonitorRegistered: { type: 'boolean' },
+          escapeMonitorMessage: { type: 'string' },
         },
       },
       render: (_args, value) => [{ type: 'text', text: String(value?.message || value?.code || 'dsh_screen_guard') }],
@@ -1214,7 +1164,7 @@ function installScreenGuard(ctx, deps = {}) {
   installPrivacyLifecycle(ctx, deps);
   installTaskEndRelock(ctx, deps);
   installAutoUnlock(ctx, deps);
-  installHumanTakeoverHotkey(ctx, deps);
+  installEscapeTakeoverMonitor(ctx, deps);
   return registered;
 }
 
@@ -1234,12 +1184,10 @@ module.exports = {
   humanHandoffDenyReason,
   humanHandoffStateFor,
   humanHandoffStatus,
-  humanHotkeyStateFor,
-  humanHotkeyStatus,
-  humanTakeoverHotkeySpec,
   humanResume,
-  handleHumanTakeoverHotkeyPress,
-  installHumanTakeoverHotkey,
+  handleEscapeMonitorKey,
+  handleEscapeTakeover,
+  installEscapeTakeoverMonitor,
   installPrivacyLifecycle,
   installAutoUnlock,
   installScreenGuard,
@@ -1247,7 +1195,6 @@ module.exports = {
   lockScreen,
   markTaskRelockPending,
   onAgentStatusForRelock,
-  parseHumanTakeoverHotkey,
   parseScreenState,
   privacyOff,
   privacyOn,
@@ -1260,9 +1207,11 @@ module.exports = {
   runProcess,
   screenGuardStatus,
   scanPrivacyOverlayPids,
-  startHumanTakeoverHotkey,
+  escapeMonitorStateFor,
+  escapeMonitorStatus,
+  startEscapeTakeoverMonitor,
   startPrivacyOverlay,
-  stopHumanTakeoverHotkey,
+  stopEscapeTakeoverMonitor,
   taskRelockStateFor,
   taskRelockStatus,
   relockOnTaskEnd,

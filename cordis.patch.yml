@@ -3,4 +3,3 @@
       name: "@local/dsh-plugin-auto-unlock"
       config:
         autoUnlockOnCua: true
-        humanTakeoverHotkey: "Control+Escape"
