@@ -298,14 +298,22 @@ function privacyOverlayAlive(child) {
  * 旧 child 不在手边时 privacy_status 会谎报「没开」、privacy_off 也杀不到 → 屏幕被蓝色遮罩锁死。
  * 按脚本里的 DSH_PRIVACY_OVERLAY_READY 标记扫，只找死掉的 state 之外的真实遮罩。
  */
-function scanPrivacyOverlayPids() {
+function isPrivacyOverlayCommand(command) {
+  const text = String(command || '');
+  return text.includes('/usr/bin/osascript')
+    && text.includes(' -l JavaScript -e ')
+    && text.includes('ObjC.import("AppKit")')
+    && text.includes(PRIVACY_READY_MARKER);
+}
+
+function scanPrivacyOverlayPids(deps = {}) {
   try {
-    const out = execFileSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 2000 });
+    const exec = deps.execFileSync || execFileSync;
+    const out = exec('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 2000 });
     const pids = [];
     for (const line of out.split('\n')) {
-      if (!line.includes(PRIVACY_READY_MARKER) || !line.includes('osascript')) continue;
-      const match = line.trim().match(/^(\d+)\s/);
-      if (match) pids.push(Number(match[1]));
+      const match = line.trim().match(/^(\d+)\s+(.+)$/);
+      if (match && isPrivacyOverlayCommand(match[2])) pids.push(Number(match[1]));
     }
     return pids;
   } catch {
@@ -314,7 +322,7 @@ function scanPrivacyOverlayPids() {
 }
 
 function privacyOverlayPids(deps = {}) {
-  return typeof deps.listPrivacyOverlayPids === 'function' ? deps.listPrivacyOverlayPids() : scanPrivacyOverlayPids();
+  return typeof deps.listPrivacyOverlayPids === 'function' ? deps.listPrivacyOverlayPids() : scanPrivacyOverlayPids(deps);
 }
 
 function privacyOverlayOn(deps = {}) {
@@ -354,8 +362,15 @@ function startPrivacyOverlay(deps = {}) {
     };
     const onData = (chunk) => {
       text += String(chunk);
-      if (text.includes(PRIVACY_READY_MARKER)) finish({ ok: true, child });
-      else if (text.length > 4096) text = text.slice(-1024);
+      const ready = text.match(/DSH_PRIVACY_OVERLAY_READY\s+(\d+)/);
+      if (ready) {
+        if (Number(ready[1]) < 1) {
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+          finish({ ok: false, error: 'privacy overlay reported 0 screens' });
+        } else {
+          finish({ ok: true, child });
+        }
+      } else if (text.length > 4096) text = text.slice(-1024);
     };
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
@@ -381,13 +396,16 @@ async function privacyOn(deps = {}) {
   }
   let started = null;
   try { started = await (deps.startPrivacyOverlay || startPrivacyOverlay)(deps); } catch (error) { started = { ok: false, error: String(error?.message || error) }; }
-  if (!started || !started.ok || !started.child) {
+  if (!started || !started.ok || !started.child || !privacyOverlayAlive(started.child)) {
     const detail = redact(started && started.error ? started.error : '', null);
     return { action: 'privacy_on', ok: false, changed: false, state: 'unknown', code: 'privacy_unavailable', message: `隐私屏遮罩启动失败${detail ? '：' + detail : ''}` };
   }
   state.child = started.child;
   if (typeof started.child.once === 'function') {
     started.child.once('exit', () => { if (state.child === started.child) state.child = null; });
+  }
+  if (!privacyOverlayOn(deps)) {
+    return { action: 'privacy_on', ok: false, changed: false, state: 'unknown', code: 'privacy_unavailable', message: '隐私屏遮罩启动后立即消失，请重试 privacy_on。' };
   }
   return { action: 'privacy_on', ok: true, changed: true, state: 'privacy_on', code: 'privacy_on', message: '已开启本机隐私屏：每块显示器上盖了蓝色置顶遮罩，中央写着「请勿打扰」。' };
 }
@@ -977,23 +995,28 @@ async function unlockScreen(deps = {}) {
   if (password === null) {
     return { action: 'unlock', ok: false, changed: false, state: 'locked', code: 'not_configured', message: NOT_CONFIGURED_MESSAGE };
   }
+  const run = deps.run || runProcess;
+  const sleep = deps.sleep || ((ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)));
+  // 显示器睡了就先制造一点用户活动；caffeinate -u -t 1 一秒后自己退出。
+  // 必须先做：息屏时 NSScreen.screens 可能为 0，先起隐私屏会明明没遮住却报 READY。
+  await invoke(run, MAC_CAFFEINATE, ['-u', '-t', '1'], { timeoutMs: 2500 });
+  await sleep(200);
   const privacyOnUnlock = deps.privacyOnUnlock !== false;
   let privacyChangedHere = false;
+  const dropPrivacy = async () => {
+    if (privacyChangedHere) { try { await privacyOff(deps); } catch { /* 解不了锁时尽力恢复屏幕可见 */ } }
+  };
   if (privacyOnUnlock) {
     const cover = await privacyOn(deps);
     if (!cover.ok) {
       return { action: 'unlock', ok: false, changed: false, state: 'locked', code: 'privacy_unavailable', message: `隐私屏遮罩没开成，已中止解锁，未输入密码。${cover.message ? ' ' + cover.message : ''}` };
     }
     privacyChangedHere = cover.changed === true;
+    if (!privacyOverlayOn(deps)) {
+      await dropPrivacy();
+      return { action: 'unlock', ok: false, changed: false, state: 'locked', code: 'privacy_unavailable', message: '隐私屏遮罩启动后立即消失，已中止解锁，未输入密码。' };
+    }
   }
-  const dropPrivacy = async () => {
-    if (privacyChangedHere) { try { await privacyOff(deps); } catch { /* 解不了锁时尽力恢复屏幕可见 */ } }
-  };
-  const run = deps.run || runProcess;
-  const sleep = deps.sleep || ((ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)));
-  // 显示器睡了就先制造一点用户活动；caffeinate -u -t 1 一秒后自己退出。
-  await invoke(run, MAC_CAFFEINATE, ['-u', '-t', '1'], { timeoutMs: 2500 });
-  await sleep(200);
   const sent = await invoke(run, MAC_OSASCRIPT, [], { input: buildUnlockScript(password), timeoutMs: 5000 });
   if (sent.code !== 0) {
     const detail = redact(`${sent.stderr || ''} ${sent.stdout || ''}`, password);
