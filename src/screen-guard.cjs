@@ -47,7 +47,7 @@ const LOCK_SCREEN_SCRIPT = [
   '',
 ].join('\n');
 
-// 隐私屏：用 macOS 自带的 JXA + AppKit 在每块显示器上盖一层黑色无边框置顶窗。
+// 隐私屏：用 macOS 自带的 JXA + AppKit 在每块显示器上盖一层蓝色无边框置顶窗，中间大字「请勿打扰」。
 // 不需要编译原生 helper；child 一直跑 osascript，杀掉它就恢复。NSWindowSharingNone 想让这层窗
 // 尽量不进入系统截屏（是否能被 ScreenCaptureKit 看见要在真机验），可访问性树是否仍可用也未验。
 const PRIVACY_OVERLAY_JXA = [
@@ -59,7 +59,7 @@ const PRIVACY_OVERLAY_JXA = [
   'for (var i = 0; i < screens.count; i += 1) {',
   '  var frame = screens.objectAtIndex(i).frame;',
   '  var win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(frame, $.NSWindowStyleMaskBorderless, $.NSBackingStoreBuffered, false);',
-  '  win.setBackgroundColor($.NSColor.blackColor);',
+  '  win.setBackgroundColor($.NSColor.colorWithSRGBRedGreenBlueAlpha(0.05, 0.30, 0.75, 1.0));',
   '  win.setOpaque(true);',
   '  win.setAlphaValue(1);',
   '  win.setLevel(1000);',
@@ -69,6 +69,17 @@ const PRIVACY_OVERLAY_JXA = [
   '  win.setHidesOnDeactivate(false);',
   '  win.setSharingType($.NSWindowSharingNone);',
   '  win.setCollectionBehavior($.NSWindowCollectionBehaviorCanJoinAllSpaces | $.NSWindowCollectionBehaviorFullScreenAuxiliary | $.NSWindowCollectionBehaviorStationary);',
+  '  var label = $.NSTextField.alloc.initWithFrame($.NSMakeRect(0, 0, frame.size.width, 200));',
+  '  label.setStringValue("请勿打扰");',
+  '  label.setFont($.NSFont.boldSystemFontOfSize(Math.max(64, Math.min(180, Math.round(frame.size.width / 12)))));',
+  '  label.setTextColor($.NSColor.whiteColor);',
+  '  label.setBordered(false);',
+  '  label.setDrawsBackground(false);',
+  '  label.setEditable(false);',
+  '  label.setSelectable(false);',
+  '  var lsize = label.attributedStringValue.size;',
+  '  label.setFrame($.NSMakeRect((frame.size.width - lsize.width) / 2, (frame.size.height - lsize.height) / 2, lsize.width + 30, lsize.height));',
+  '  win.contentView.addSubview(label);',
   '  win.orderFrontRegardless;',
   '}',
   'console.log("DSH_PRIVACY_OVERLAY_READY " + screens.count);',
@@ -310,7 +321,7 @@ async function privacyOn(deps = {}) {
   if (typeof started.child.once === 'function') {
     started.child.once('exit', () => { if (state.child === started.child) state.child = null; });
   }
-  return { action: 'privacy_on', ok: true, changed: true, state: 'privacy_on', code: 'privacy_on', message: '已开启本机隐私屏：每块显示器上盖了黑色置顶遮罩。' };
+  return { action: 'privacy_on', ok: true, changed: true, state: 'privacy_on', code: 'privacy_on', message: '已开启本机隐私屏：每块显示器上盖了蓝色置顶遮罩，中央写着「请勿打扰」。' };
 }
 
 async function privacyOff(deps = {}) {
@@ -572,15 +583,15 @@ function registerScreenGuardTool(ctx, deps = {}) {
     name: 'dsh_screen_guard',
     description: 'macOS-only opt-in screen unlock helper. Use only after a computer-use call reports sessionLocked true or SESSION_LOCKED, and only when the user has set this up. '
       + 'The user must first set it up with action enroll: a local hidden-answer dialog asks them once and stores the screen password (via stdin) in the dedicated macOS Keychain item ai.dsh.screen-guard; every later unlock reads it and types automatically. This tool never accepts or returns a password. '
-      + 'Actions: status reports locked/unlocked and whether configured; enroll asks the user locally, once, for the screen password (never pass a password as an argument); unlock covers every display with a black privacy overlay by default, then wakes the display, types the saved password at the macOS lock screen and verifies the state again; lock locks the screen again after you finish. '
-      + 'privacy_on covers every display with a local always-on-top black AppKit overlay (screen-capture invisibility has not been verified), privacy_status reports whether that overlay is on, and privacy_off removes it. '
+      + 'Actions: status reports locked/unlocked and whether configured; enroll asks the user locally, once, for the screen password (never pass a password as an argument); unlock covers every display with a blue privacy overlay showing 请勿打扰 by default, then wakes the display, types the saved password at the macOS lock screen and verifies the state again; lock locks the screen again after you finish. '
+      + 'privacy_on covers every display with a local always-on-top blue AppKit overlay showing 请勿打扰 (screen-capture invisibility has not been verified), privacy_status reports whether that overlay is on, and privacy_off removes it. '
       + 'After unlock, read a fresh computer-use state before UI actions. If relock_on_task_end is true (the default), a pending task-end re-lock is remembered for this Agent: when its agent/status becomes idle (the turn finishes or exits), it first removes the privacy overlay and then locks the screen. There is no countdown or time limit. Call lock at any time to re-lock immediately. If unlock fails after raising the overlay, it removes the overlay it raised. Call privacy_off before handing the screen back.',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['status', 'enroll', 'unlock', 'lock', 'privacy_on', 'privacy_off', 'privacy_status'],
-        description: 'status: report whether the macOS console session is locked and whether a password is configured. enroll: show a local hidden-answer dialog so the user can enter their screen password once; it is stored in the dedicated ai.dsh.screen-guard Keychain item for automatic use later (never pass a password as an argument). unlock: one-shot unlock. lock: send the lock-screen shortcut when finished. privacy_on / privacy_off: add or remove the black privacy overlay on every display. privacy_status: report whether the overlay is on.',
+        description: 'status: report whether the macOS console session is locked and whether a password is configured. enroll: show a local hidden-answer dialog so the user can enter their screen password once; it is stored in the dedicated ai.dsh.screen-guard Keychain item for automatic use later (never pass a password as an argument). unlock: one-shot unlock. lock: send the lock-screen shortcut when finished. privacy_on / privacy_off: add or remove the blue privacy overlay showing 请勿打扰 on every display. privacy_status: report whether the overlay is on.',
       },
       relock_on_task_end: {
         type: 'boolean',
@@ -590,7 +601,7 @@ function registerScreenGuardTool(ctx, deps = {}) {
       privacy_on_unlock: {
         type: 'boolean',
         default: true,
-        description: 'unlock only: default true. Raise the black privacy overlay on every display before typing the password; if the overlay cannot start, abort without unlocking. Set false only when the user explicitly wants to see the screen.',
+        description: 'unlock only: default true. Raise the blue privacy overlay showing 请勿打扰 on every display before typing the password; if the overlay cannot start, abort without unlocking. Set false only when the user explicitly wants to see the screen.',
       },
     },
     output: {

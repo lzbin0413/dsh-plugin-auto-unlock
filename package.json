@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-plugin-auto-unlock",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "icon": "./icon.svg",
   "description": "macOS 登录后锁屏的一键解锁与隐私屏 Host-only bundle",

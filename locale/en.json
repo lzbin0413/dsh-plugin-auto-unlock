@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Auto unlock",
-    "description": "For a macOS locked console session after login, ask the Agent in chat to call the dsh_screen_guard tool: run status first, enroll once in a local hidden dialog to save the screen password in Keychain, then unlock covers every display with a black privacy overlay before unlocking. Not for FileVault boot unlock."
+    "description": "For a macOS locked console session after login, ask the Agent in chat to call the dsh_screen_guard tool: run status first, enroll once in a local hidden dialog to save the screen password in Keychain, then unlock covers every display with a blue privacy overlay showing 请勿打扰 before unlocking. Not for FileVault boot unlock."
   }
 }
