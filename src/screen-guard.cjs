@@ -89,7 +89,10 @@ const PRIVACY_OVERLAY_JXA = [
 const PRIVACY_READY_MARKER = 'DSH_PRIVACY_OVERLAY_READY';
 const PRIVACY_START_TIMEOUT_MS = 3000;
 const privacyState = { child: null };
-const taskRelockState = { pending: false, agentId: null, lastResult: null };
+// 按 agentId 分开记：每个 Agent 解锁成功后各挂一份「这个 Agent 的 agent/status 变 idle 就回锁」。
+// 无 agentId 的手工调用用空字符串当 key。
+const taskRelockState = { byAgent: new Map(), lastResult: null };
+const AUTO_UNLOCK_TOOL = 'cua_run_code';
 
 const NOT_CONFIGURED_MESSAGE = '还没有配置屏幕密码（macOS 钥匙串的 ai.dsh.screen-guard 专用条目）。'
   + '请调用 dsh_screen_guard 的 enroll 动作（会在用户本人面前弹隐藏输入框，需要用户本人输入）：输入一次后存进这个专用条目，'
@@ -355,23 +358,36 @@ function taskRelockStateFor(deps = {}) {
   return deps.taskRelockState || taskRelockState;
 }
 
-/** 回锁状态：pending = 解锁成功后挂着一笔「这个 Agent 的任务结束就回锁」。没有计时器、没有时限。 */
-function taskRelockStatus(deps = {}) {
+function taskRelockEntriesFor(deps = {}) {
   const state = taskRelockStateFor(deps);
-  return { pending: state.pending === true, agentId: state.agentId || null, lastResult: state.lastResult || null };
+  if (!(state.byAgent instanceof Map)) state.byAgent = new Map();
+  return state.byAgent;
 }
 
-function clearTaskRelock(deps = {}) {
+/** 回锁状态：pending = 解锁成功后挂着一笔「这个 Agent 的任务结束就回锁」。没有计时器、没有时限。 */
+function taskRelockStatus(deps = {}) {
+  const entries = taskRelockEntriesFor(deps);
+  if (typeof deps.agentId === 'string' && deps.agentId) {
+    const record = entries.get(deps.agentId) || null;
+    return { pending: !!record && record.pending === true, agentId: record ? deps.agentId : null, lastResult: record ? (record.lastResult || null) : null };
+  }
+  const pendingEntries = [...entries].filter(([, record]) => record && record.pending === true);
+  const first = pendingEntries[0] || null;
+  return { pending: pendingEntries.length > 0, agentId: first ? first[0] : null, lastResult: first ? (first[1].lastResult || null) : null };
+}
+
+function clearTaskRelock(deps = {}, options = {}) {
   const state = taskRelockStateFor(deps);
-  state.pending = false;
-  state.agentId = null;
+  const entries = taskRelockEntriesFor(deps);
+  if (options.all === true || !(typeof deps.agentId === 'string' && deps.agentId)) entries.clear();
+  else entries.delete(deps.agentId);
   return state;
 }
 
 function markTaskRelockPending(deps = {}) {
   const state = taskRelockStateFor(deps);
-  state.pending = true;
-  state.agentId = typeof deps.agentId === 'string' && deps.agentId ? deps.agentId : null;
+  const key = typeof deps.agentId === 'string' && deps.agentId ? deps.agentId : '';
+  taskRelockEntriesFor(deps).set(key, { pending: true, lastResult: null });
   state.lastResult = null;
   return state;
 }
@@ -382,34 +398,45 @@ function markTaskRelockPending(deps = {}) {
  */
 async function relockOnTaskEnd(deps = {}) {
   const state = taskRelockStateFor(deps);
-  if (!state.pending) {
+  const entries = taskRelockEntriesFor(deps);
+  let key = typeof deps.agentId === 'string' && deps.agentId ? deps.agentId : null;
+  if (key === null) {
+    const pending = [...entries].find(([, record]) => record && record.pending === true);
+    if (!pending) {
+      return { action: 'relock_on_task_end', ok: true, changed: false, state: 'idle', code: 'no_relock_pending', message: '当前没有待执行的任务结束回锁。' };
+    }
+    key = pending[0];
+  }
+  const record = entries.get(key);
+  if (!record || record.pending !== true) {
+    const other = [...entries].some(([, value]) => value && value.pending === true);
+    if (other) {
+      return { action: 'relock_on_task_end', ok: true, changed: false, state: 'idle', code: 'other_agent', message: '这个 Agent 不是解锁时记录的 Agent，不回锁。' };
+    }
     return { action: 'relock_on_task_end', ok: true, changed: false, state: 'idle', code: 'no_relock_pending', message: '当前没有待执行的任务结束回锁。' };
   }
-  if (deps.agentId && state.agentId && deps.agentId !== state.agentId) {
-    return { action: 'relock_on_task_end', ok: true, changed: false, state: 'idle', code: 'other_agent', message: '这个 Agent 不是解锁时记录的 Agent，不回锁。' };
-  }
   // 先认领，防止同一刻多个 idle 事件重复跑；失败时把 pending 还回去，下次还能回锁。
-  state.pending = false;
+  record.pending = false;
   let before = null;
   try { before = await getScreenState(deps); } catch { /* 读不到也继续试 */ }
   if (before && before.locked === true) {
-    state.lastResult = { action: 'relock_on_task_end', ok: true, changed: false, state: 'locked', code: 'already_locked', message: '任务结束回锁：屏幕已经锁定。' };
-    clearTaskRelock(deps);
-    return state.lastResult;
+    record.lastResult = { action: 'relock_on_task_end', ok: true, changed: false, state: 'locked', code: 'already_locked', message: '任务结束回锁：屏幕已经锁定。' };
+    state.lastResult = record.lastResult;
+    return record.lastResult;
   }
   try { await privacyOff(deps); } catch { /* 没开遮罩或关失败都不拦锁屏 */ }
   const result = await lockScreen(deps);
+  record.lastResult = result;
   state.lastResult = result;
-  if (!result.ok) state.pending = true;
+  if (!result.ok) record.pending = true;
   return result;
 }
 
 /** agent/status 事件处理：只对「解锁时那个 Agent」的 idle 生效。返回 Promise 或 null。 */
 function onAgentStatusForRelock(payload, deps = {}) {
-  const state = taskRelockStateFor(deps);
-  if (!state.pending || !payload || payload.status !== 'idle') return null;
+  if (!payload || payload.status !== 'idle' || !payload.agent || !payload.agent.id) return null;
   const id = payload.agent?.id;
-  if (state.agentId && id !== state.agentId) return null;
+  if (!taskRelockStatus({ ...deps, agentId: id }).pending) return null;
   return relockOnTaskEnd({ ...deps, agentId: id });
 }
 
@@ -422,6 +449,59 @@ function installTaskEndRelock(ctx, deps = {}) {
         if (pending && typeof pending.catch === 'function') pending.catch(() => {});
       } catch { /* 回锁失败不能影响宿主事件循环 */ }
     }, { global: true });
+    return typeof dispose === 'function' ? dispose : () => {};
+  } catch { return () => {}; }
+}
+
+/**
+ * cua_run_code 的 tools/pre-execute waterfall 钩子。
+ * 只在这个计算机操作工具即将 dispatch 前检查本机锁屏状态：锁着就用现有 unlockScreen（先隐私屏）解锁，
+ * 然后放行 next()，原 cua_run_code 就在同一个 tool call 里继续跑；未锁、未配置或任何异常都原样放行。
+ * 多个并行 cua_run_code 共用一个 inFlight Promise，只输一次密码。
+ */
+function createAutoUnlockGate(deps = {}) {
+  let inFlight = null;
+
+  async function unlockOnce(exec) {
+    const callDeps = { ...deps, agentId: (exec && exec.agent && exec.agent.id) || deps.agentId || null };
+    try {
+      const screen = await getScreenState(callDeps);
+      if (!screen || screen.locked !== true) return { attempted: false };
+      return await unlockScreen({ ...callDeps, privacyOnUnlock: true, relockOnTaskEnd: true });
+    } catch (error) {
+      return { ok: false, code: 'auto_unlock_error', message: String(error?.message || error) };
+    }
+  }
+
+  return async function autoUnlockGate(exec, next) {
+    if (!exec || exec.name !== AUTO_UNLOCK_TOOL || deps.autoUnlockOnCua === false) return next();
+    if (exec.signal && exec.signal.aborted) return { kind: 'cancel' };
+
+    let result = null;
+    try {
+      if (inFlight) result = await inFlight;
+      else {
+        const pending = unlockOnce(exec);
+        inFlight = pending;
+        try { result = await pending; }
+        finally { if (inFlight === pending) inFlight = null; }
+      }
+    } catch { /* 自动解锁失败一律放行原调用；原 cua_run_code 自己会报 sessionLocked */ }
+
+    if (result && result.ok === true && result.code === 'unlocked' && exec.agent && exec.agent.id) {
+      // 并行等同一个 inFlight 的另一个 Agent 也要有自己的回锁记录。
+      markTaskRelockPending({ ...deps, agentId: exec.agent.id });
+    }
+    if (exec.signal && exec.signal.aborted) return { kind: 'cancel' };
+    return next();
+  };
+}
+
+function installAutoUnlock(ctx, deps = {}) {
+  if (!ctx || typeof ctx.on !== 'function') return () => {};
+  try {
+    const gate = createAutoUnlockGate(deps);
+    const dispose = ctx.on('tools/pre-execute', (exec, next) => gate(exec, next), { global: true });
     return typeof dispose === 'function' ? dispose : () => {};
   } catch { return () => {}; }
 }
@@ -533,7 +613,7 @@ async function lockScreen(deps = {}) {
   if (result.code !== 0) {
     return { action: 'lock', ok: false, changed: false, state: 'unknown', code: 'osascript_failed', message: `锁屏快捷键发送失败（exit ${result.code}）。` };
   }
-  clearTaskRelock(deps);
+  clearTaskRelock(deps, { all: true });
   return { action: 'lock', ok: true, changed: true, state: 'unknown', code: 'lock_sent', message: '已发送锁定屏幕快捷键（Control-Command-Q）。' };
 }
 
@@ -641,10 +721,12 @@ function installScreenGuard(ctx, deps = {}) {
   const registered = registerScreenGuardTool(ctx, deps);
   if (registered === false) return false;
   installTaskEndRelock(ctx, deps);
+  installAutoUnlock(ctx, deps);
   return registered;
 }
 
 module.exports = {
+  AUTO_UNLOCK_TOOL,
   LOCK_SCREEN_SCRIPT,
   PRIVACY_OVERLAY_JXA,
   PRIVACY_READY_MARKER,
@@ -652,8 +734,10 @@ module.exports = {
   SESSION_STATE_JXA,
   buildUnlockScript,
   buildEnrollScript,
+  createAutoUnlockGate,
   enrollScreenPassword,
   getScreenState,
+  installAutoUnlock,
   installScreenGuard,
   installTaskEndRelock,
   lockScreen,

@@ -7,9 +7,9 @@ export const inject = ['tools'];
 
 /**
  * Host-only bundle 入口。
- * 具体动作（状态/配置/解锁/隐私屏等）由 screen-guard.cjs 注册到 tools 服务。
- * 这是从 PR #119 参考代码拷来的候选实现，尚未真机验证。
+ * screen-guard.cjs 注册 dsh_screen_guard 工具、agent/status 回锁和 tools/pre-execute 自动解锁钩子。
+ * config.autoUnlockOnCua 默认 true：cua_run_code 即将运行时，锁屏就自动先开隐私屏再解锁。
  */
-export function apply(ctx) {
-  installScreenGuard(ctx);
+export function apply(ctx, config = {}) {
+  installScreenGuard(ctx, { autoUnlockOnCua: config?.autoUnlockOnCua !== false });
 }
