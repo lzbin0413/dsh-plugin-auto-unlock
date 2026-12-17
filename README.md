@@ -1,6 +1,6 @@
 # dsh-plugin-auto-unlock
 
-DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVault 开机解锁）。在对话里让 Agent 调 `dsh_screen_guard` 工具：先 `status`，首次用 `enroll` 在用户本机隐藏输入框输一次屏幕密码，存入钥匙串 `ai.dsh.screen-guard`。自 v0.3.0 起，`cua_run_code` 执行前发现锁屏会自动开隐私屏并解锁，无需先手动调 `dsh_screen_guard`。v0.4.0 起加入通用「人工接管」接口：`human_handoff` / `human_resume`。v0.5.1 修 HMR 重载后旧隐私屏 osascript 变孤儿、屏幕被遮罩锁死。v0.6.0 起改「隐私屏双 Esc 接管」：隐私屏开着时 1.5 秒内连按两下 Esc → 先锁屏确认 → 撤隐私屏并进入人工接管（scene: escape）。
+macOS 登录后锁屏的一键解锁与隐私屏 DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVault 开机解锁）。在对话里让 Agent 调 `dsh_screen_guard` 工具：先 `status`，首次用 `enroll` 在用户本机隐藏输入框输一次屏幕密码，存入钥匙串 `ai.dsh.screen-guard`。自 v0.3.0 起，`cua_run_code` 执行前发现锁屏会自动开隐私屏并解锁，无需先手动调 `dsh_screen_guard`。v0.4.0 起加入通用「人工接管」接口：`human_handoff` / `human_resume`。v0.5.1 修 HMR 重载后旧隐私屏 osascript 变孤儿、屏幕被遮罩锁死。v0.6.0 起改「隐私屏双 Esc 接管」：隐私屏开着时 1.5 秒内连按两下 Esc → 先锁屏确认 → 撤隐私屏并进入人工接管（scene: escape）。
 
 ## 工具
 
