@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "自动解闭锁",
-    "description": "macOS 登录后的用户锁屏下，在对话里让 Agent 调 dsh_screen_guard 工具：先 status，首次用 enroll 在本机隐藏输入框输一次屏幕密码并存入钥匙串，之后可 unlock 解锁，privacy_on 用黑色置顶窗遮住所有显示器。不支持 FileVault 开机解锁。"
+    "description": "macOS 登录后的用户锁屏下，在对话里让 Agent 调 dsh_screen_guard 工具：先 status，首次用 enroll 在本机隐藏输入框输一次屏幕密码并存入钥匙串，之后 unlock 会先给所有显示器盖黑色隐私屏再解锁。不支持 FileVault 开机解锁。"
   }
 }

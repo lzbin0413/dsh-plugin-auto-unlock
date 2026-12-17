@@ -444,8 +444,9 @@ async function screenGuardStatus(deps = {}) {
 }
 
 /**
- * 一键解锁：确认已锁 → 从钥匙串取密码 → 唤醒显示器 → 用 System Events 输入密码并回车 → 再看状态。
+ * 一键解锁：确认已锁 → 从钥匙串取密码 → 先盖隐私屏 → 唤醒显示器 → 用 System Events 输入密码并回车 → 再看状态。
  * 只有读到 locked === false 才返回 ok:true；是否真的解锁以这一次重新读取为准。
+ * 隐私屏默认先盖再输密码：盖不上就中止，不把桌面露出来。
  */
 async function unlockScreen(deps = {}) {
   const platform = deps.platform || process.platform;
@@ -465,6 +466,18 @@ async function unlockScreen(deps = {}) {
   if (password === null) {
     return { action: 'unlock', ok: false, changed: false, state: 'locked', code: 'not_configured', message: NOT_CONFIGURED_MESSAGE };
   }
+  const privacyOnUnlock = deps.privacyOnUnlock !== false;
+  let privacyChangedHere = false;
+  if (privacyOnUnlock) {
+    const cover = await privacyOn(deps);
+    if (!cover.ok) {
+      return { action: 'unlock', ok: false, changed: false, state: 'locked', code: 'privacy_unavailable', message: `隐私屏遮罩没开成，已中止解锁，未输入密码。${cover.message ? ' ' + cover.message : ''}` };
+    }
+    privacyChangedHere = cover.changed === true;
+  }
+  const dropPrivacy = async () => {
+    if (privacyChangedHere) { try { await privacyOff(deps); } catch { /* 解不了锁时尽力恢复屏幕可见 */ } }
+  };
   const run = deps.run || runProcess;
   const sleep = deps.sleep || ((ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)));
   // 显示器睡了就先制造一点用户活动；caffeinate -u -t 1 一秒后自己退出。
@@ -473,6 +486,7 @@ async function unlockScreen(deps = {}) {
   const sent = await invoke(run, MAC_OSASCRIPT, [], { input: buildUnlockScript(password), timeoutMs: 5000 });
   if (sent.code !== 0) {
     const detail = redact(`${sent.stderr || ''} ${sent.stdout || ''}`, password);
+    await dropPrivacy();
     return { action: 'unlock', ok: false, changed: false, state: 'locked', code: 'osascript_failed', message: `osascript 执行失败（exit ${sent.code}）${detail ? '：' + detail : ''}` };
   }
   let after = null;
@@ -487,11 +501,13 @@ async function unlockScreen(deps = {}) {
       else clearTaskRelock(deps);
       return {
         action: 'unlock', ok: true, changed: true, state: 'unlocked', code: 'unlocked', relockPending,
-        message: '已输入登录密码并确认屏幕已解锁。读一次新的 computer-use 状态再继续。'
+        privacy: privacyOnUnlock ? 'privacy_on' : 'privacy_off',
+        message: '已输入登录密码并确认屏幕已解锁。' + (privacyOnUnlock ? '隐私屏遮罩已开着。' : '') + '读一次新的 computer-use 状态再继续。'
           + (relockPending ? '任务结束回锁已就绪：这个 Agent 的 agent/status 变为 idle 时，会先关隐私屏再锁屏；也可随时调用 lock 主动回锁。' : ''),
       };
     }
   }
+  await dropPrivacy();
   return { action: 'unlock', ok: false, changed: false, state: after && after.locked ? 'locked' : 'unknown', code: 'unlock_failed', message: '已发送解锁按键，但重新读取时屏幕仍未解锁。检查辅助功能权限和钥匙串里的密码后重试。' };
 }
 
@@ -556,9 +572,9 @@ function registerScreenGuardTool(ctx, deps = {}) {
     name: 'dsh_screen_guard',
     description: 'macOS-only opt-in screen unlock helper. Use only after a computer-use call reports sessionLocked true or SESSION_LOCKED, and only when the user has set this up. '
       + 'The user must first set it up with action enroll: a local hidden-answer dialog asks them once and stores the screen password (via stdin) in the dedicated macOS Keychain item ai.dsh.screen-guard; every later unlock reads it and types automatically. This tool never accepts or returns a password. '
-      + 'Actions: status reports locked/unlocked and whether configured; enroll asks the user locally, once, for the screen password (never pass a password as an argument); unlock wakes the display, types the saved password at the macOS lock screen and verifies the state again; lock locks the screen again after you finish. '
+      + 'Actions: status reports locked/unlocked and whether configured; enroll asks the user locally, once, for the screen password (never pass a password as an argument); unlock covers every display with a black privacy overlay by default, then wakes the display, types the saved password at the macOS lock screen and verifies the state again; lock locks the screen again after you finish. '
       + 'privacy_on covers every display with a local always-on-top black AppKit overlay (screen-capture invisibility has not been verified), privacy_status reports whether that overlay is on, and privacy_off removes it. '
-      + 'After unlock, read a fresh computer-use state before UI actions. If relock_on_task_end is true (the default), a pending task-end re-lock is remembered for this Agent: when its agent/status becomes idle (the turn finishes or exits), it first removes the privacy overlay and then locks the screen. There is no countdown or time limit. Call lock at any time to re-lock immediately. Call privacy_on only when the user wants the screen hidden; call privacy_off before handing the screen back.',
+      + 'After unlock, read a fresh computer-use state before UI actions. If relock_on_task_end is true (the default), a pending task-end re-lock is remembered for this Agent: when its agent/status becomes idle (the turn finishes or exits), it first removes the privacy overlay and then locks the screen. There is no countdown or time limit. Call lock at any time to re-lock immediately. If unlock fails after raising the overlay, it removes the overlay it raised. Call privacy_off before handing the screen back.',
     parameters: {
       action: {
         type: 'string',
@@ -570,6 +586,11 @@ function registerScreenGuardTool(ctx, deps = {}) {
         type: 'boolean',
         default: true,
         description: 'unlock only: default true. After unlock, remember a pending task-end re-lock for this Agent; when its agent/status becomes idle (turn done or exited), close the privacy overlay and send the lock shortcut. There is no time limit. Set false to skip that and call lock yourself.',
+      },
+      privacy_on_unlock: {
+        type: 'boolean',
+        default: true,
+        description: 'unlock only: default true. Raise the black privacy overlay on every display before typing the password; if the overlay cannot start, abort without unlocking. Set false only when the user explicitly wants to see the screen.',
       },
     },
     output: {
@@ -585,6 +606,7 @@ function registerScreenGuardTool(ctx, deps = {}) {
           code: { type: 'string' },
           message: { type: 'string' },
           relockPending: { type: 'boolean' },
+          privacy: { type: 'string' },
         },
       },
       render: (_args, value) => [{ type: 'text', text: String(value?.message || value?.code || 'dsh_screen_guard') }],
@@ -593,7 +615,7 @@ function registerScreenGuardTool(ctx, deps = {}) {
       const callDeps = { ...deps, agentId: exec?.agent?.id || deps.agentId || null };
       if (args.action === 'status') return screenGuardStatus(callDeps);
       if (args.action === 'enroll') return enrollScreenPassword(callDeps);
-      if (args.action === 'unlock') return unlockScreen({ ...callDeps, relockOnTaskEnd: args.relock_on_task_end !== false });
+      if (args.action === 'unlock') return unlockScreen({ ...callDeps, relockOnTaskEnd: args.relock_on_task_end !== false, privacyOnUnlock: args.privacy_on_unlock !== false });
       if (args.action === 'lock') return lockScreen(callDeps);
       if (args.action === 'privacy_on') return privacyOn(callDeps);
       if (args.action === 'privacy_off') return privacyOff(callDeps);
