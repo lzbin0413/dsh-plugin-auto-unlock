@@ -1,6 +1,6 @@
 # dsh-plugin-auto-unlock
 
-DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVault 开机解锁）。在对话里让 Agent 调 `dsh_screen_guard` 工具：先 `status`，首次用 `enroll` 在用户本机隐藏输入框输一次屏幕密码，存入钥匙串 `ai.dsh.screen-guard`。自 v0.3.0 起，`cua_run_code` 执行前发现锁屏会自动开隐私屏并解锁，无需先手动调 `dsh_screen_guard`。v0.4.0 起加入通用「人工接管」接口：`human_handoff` / `human_resume`。v0.5.0 起加全局「人工接管热键」：默认按 Ctrl+Esc 进入/退出人工接管。
+DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVault 开机解锁）。在对话里让 Agent 调 `dsh_screen_guard` 工具：先 `status`，首次用 `enroll` 在用户本机隐藏输入框输一次屏幕密码，存入钥匙串 `ai.dsh.screen-guard`。自 v0.3.0 起，`cua_run_code` 执行前发现锁屏会自动开隐私屏并解锁，无需先手动调 `dsh_screen_guard`。v0.4.0 起加入通用「人工接管」接口：`human_handoff` / `human_resume`。v0.5.0 起加全局「人工接管热键」：默认按 Ctrl+Esc 进入/退出人工接管。v0.5.1 修 HMR 重载后旧隐私屏 osascript 变孤儿、屏幕被遮罩锁死。
 
 ## 工具
 
@@ -27,6 +27,10 @@ DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVau
 - 按一下：不在人工接管中 → `humanHandoff`（`scene: 'hotkey'`、`agentId: null`、`reason: 'user_hotkey'`；会关隐私屏、暂停待回锁、挡 `cua_run_code`）；已在人工接管中（任何 scene）→ `humanResume`。不锁屏/解锁、不读密码、不打断正在执行的 `cua_run_code`，重启清零。
 - `status` 增加 `hotkeyRegistered` / `hotkey` / `hotkeyStatus` / `hotkeyMessage`（并在 message 里提示），注册失败报 `invalid` 或 `unavailable`，不静默。
 
+## 隐私屏防锁死（v0.5.1）
+
+- HMR 重载会让模块级 `privacyState.child` 归零，旧隐私屏 osascript 仍盖在屏上 → `privacy_status` 谎报「没开」、`privacy_off` 的 not_on 杀不到。`installPrivacyLifecycle(ctx, deps)` 在 `ctx.effect` cleanup 时杀本模块的 overlay child 并扫杀残留；`scanPrivacyOverlayPids()` 用 `PS` 找带 `DSH_PRIVACY_OVERLAY_READY` 的 osascript 孤儿 pid；`privacyStatus` / `privacyOff` / `privacyOn` / `humanHandoff` 的 privacyBefore 都认孤儿。
+
 ## 文件
 
 - `index.js`：bundle 入口，**静态 ESM import** 引 `src/screen-guard.cjs`（这样 DSH HMR 的 moduleGraph 才看得到依赖边，改代码后 `set_plugin(false→true)` 才能热重载；别改回 `createRequire`），`apply(ctx, config)` 把 `config.autoUnlockOnCua` 和 `config.humanTakeoverHotkey` 传给 `installScreenGuard(ctx)`。
@@ -34,10 +38,11 @@ DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVau
 - `src/human-takeover-hotkey.swift`：全局人工接管热键的 Carbon helper（argv keyCode+modifiers；stdout `DSH_HOTKEY_READY` / `DSH_HOTKEY_PRESSED`）。
 - `cordis.patch.yml`：插入 `dsh-plugin-auto-unlock` 的 patch。
 - `bin/screen-guard.cjs`：CLI 兜底（六个子命令，不依赖 DSH）。
-- `package.json`：`@local/dsh-plugin-auto-unlock` 0.5.0，`engines.dsh: ^0.3.0-rc.3`，`bin.dsh-screen-guard`。
+- `package.json`：`@local/dsh-plugin-auto-unlock` 0.5.1，`engines.dsh: ^0.3.0-rc.3`，`bin.dsh-screen-guard`。
 - `locale/`：中英文显示元数据；`icon.svg`：插件图标。
-- `test/unlock-privacy.test.cjs`、`test/auto-unlock.test.cjs`、`test/human-handoff.test.cjs` 和 `test/human-takeover-hotkey.test.cjs`：`node --test test/*.test.cjs` 单测，24/24。
+- `test/unlock-privacy.test.cjs`、`test/auto-unlock.test.cjs`、`test/human-handoff.test.cjs` 和 `test/human-takeover-hotkey.test.cjs`：`node --test test/*.test.cjs` 单测，28/28。
 
 ## 状态
 
+v0.5.1：修 HMR 重载后旧隐私屏 osascript 成孤儿遮罩锁死（`privacy_status` 谎报没开、`privacy_off` 杀不到）。新增 `installPrivacyLifecycle(ctx)` 在 `ctx.effect` cleanup 杀 overlay child、`scanPrivacyOverlayPids()` 扫 `DSH_PRIVACY_OVERLAY_READY` 孤儿 pid；privacyStatus/Off/On 与 humanHandoff privacyBefore 均认孤儿。单测 28/28。真机已验：2026-12-17 12:01 用户报「锁死隐私屏」，kill 两个孤儿 27204/41124 后恢复。
 v0.5.0：新增全局人工接管热键（默认 `Control+Escape`，`config.humanTakeoverHotkey` 可改/空串关）；`src/human-takeover-hotkey.swift` helper + `ctx.effect`；`status` 增加 hotkey 字段。单测 24/24（原 16 + 热键 8）。真机已验（2026-12-17，桌面解锁态）：`hotkeyRegistered:true`；Ctrl+Esc 第一下 → 人工接管中（scene hotkey）→ `cua_run_code` 被 deny → 第二下恢复；`privacy_on` 开着时按一下变没开、再按一下恢复。锁屏态下 Ctrl+Esc 未验。v0.4.0：新增 `human_handoff` / `human_resume` 两个动作和「人工接管中」状态；第一个 `scene` 值 `captcha`，`scene` 是开放字符串。单测 16/16。真机已验（2026-12-17）：`human_handoff` → `status` 显示人工接管中 → `cua_run_code` 被 deny → `human_resume` 后恢复可跑；接管时隐私屏已关、待回锁暂停，`human_resume` 后两者恢复；`lock` → `cua_run_code` 仍自动解锁（`sessionLocked:false`、任务结束回锁已就绪）。v0.3.0：`cua_run_code` 的 `tools/pre-execute` 自动解锁钩子（锁屏才触发，`autoUnlockOnCua` 可关）；回锁按 Agent 记 pending；新增 `bin/screen-guard.cjs` CLI 六命令。单测 12/12。真机：`dsh_screen_guard lock` 后直接调 `cua_run_code` → `getCapabilities().sessionLocked === false`（自动隐私屏 + 自动解锁 + 本 Agent pending）；`node bin/screen-guard.cjs unlock` 从锁屏解锁、`privacy-status` 看到遮罩，`privacy-off` 收干净。v0.2.1：隐私屏改成蓝底＋居中白字大字「请勿打扰」。v0.2.0：`unlock` 默认自动先开隐私屏（`privacy_on_unlock: true`）；隐私屏启动失败则中止解锁。已单测＋真机实测：锁屏 → unlock 返回 `privacy_on`、`privacy_status` 为开。v0.1.0：显示元数据已补，已在本机 desktop profile 用 `plugin_manager` 的 `install_bundle` 试装（`include:dsh-plugin-auto-unlock`，enabled，fiberPhase active）。已实测全部 7 个动作：`status` / `privacy_status` / `privacy_on` / `privacy_off` / `enroll` / `lock` / `unlock`（真实锁屏→解锁成功）。真实 `agent/status` idle 的自动回锁未单独验证（单测覆盖）；无浏览器控制，Plugin Manager 页面渲染未验证；遮罩对截屏是否不可见仍未验。撤销已存密码：钥匙串访问里搜 `ai.dsh.screen-guard` 删除。

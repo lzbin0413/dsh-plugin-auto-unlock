@@ -19,7 +19,7 @@
  * 需要宿主/系统给 osascript 辅助功能权限（首次会弹窗）。是否可用以真实 Mac 为准，mock 单测只验逻辑。
  */
 
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -292,6 +292,39 @@ function privacyOverlayAlive(child) {
   return true;
 }
 
+/**
+ * 找本插件残留的隐私屏 osascript 进程。HMR 重载会让模块级 privacyState 归零，
+ * 旧 child 不在手边时 privacy_status 会谎报「没开」、privacy_off 也杀不到 → 屏幕被蓝色遮罩锁死。
+ * 按脚本里的 DSH_PRIVACY_OVERLAY_READY 标记扫，只找死掉的 state 之外的真实遮罩。
+ */
+function scanPrivacyOverlayPids() {
+  try {
+    const out = execFileSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 2000 });
+    const pids = [];
+    for (const line of out.split('\n')) {
+      if (!line.includes(PRIVACY_READY_MARKER) || !line.includes('osascript')) continue;
+      const match = line.trim().match(/^(\d+)\s/);
+      if (match) pids.push(Number(match[1]));
+    }
+    return pids;
+  } catch {
+    return [];
+  }
+}
+
+function privacyOverlayPids(deps = {}) {
+  return typeof deps.listPrivacyOverlayPids === 'function' ? deps.listPrivacyOverlayPids() : scanPrivacyOverlayPids();
+}
+
+function privacyOverlayOn(deps = {}) {
+  return privacyOverlayAlive(privacyStateFor(deps).child) || privacyOverlayPids(deps).length > 0;
+}
+
+function killPrivacyOverlayPid(pid, deps = {}) {
+  if (typeof deps.killPrivacyOverlayPid === 'function') return deps.killPrivacyOverlayPid(pid);
+  process.kill(pid, 'SIGTERM');
+}
+
 /** 起一个常驻 osascript helper，等它在 stderr 打 READY 再返回。它一死窗口就消失。 */
 function startPrivacyOverlay(deps = {}) {
   const spawnFn = deps.spawn || spawn;
@@ -342,7 +375,7 @@ async function privacyOn(deps = {}) {
     return { action: 'privacy_on', ok: false, changed: false, state: 'unsupported', code: 'unsupported_platform', message: 'dsh_screen_guard 目前只支持 macOS。' };
   }
   const state = privacyStateFor(deps);
-  if (privacyOverlayAlive(state.child)) {
+  if (privacyOverlayOn(deps)) {
     return { action: 'privacy_on', ok: true, changed: false, state: 'privacy_on', code: 'already_on', message: '隐私屏遮罩已经开着。' };
   }
   let started = null;
@@ -365,12 +398,19 @@ async function privacyOff(deps = {}) {
   }
   const state = privacyStateFor(deps);
   const child = state.child;
-  if (!privacyOverlayAlive(child)) {
+  const childAlive = privacyOverlayAlive(child);
+  const stalePids = privacyOverlayPids(deps).filter((pid) => !childAlive || !child || pid !== child.pid);
+  if (!childAlive && stalePids.length === 0) {
     state.child = null;
     return { action: 'privacy_off', ok: true, changed: false, state: 'privacy_off', code: 'not_on', message: '隐私屏遮罩当前没有开。' };
   }
-  try { child.kill('SIGTERM'); } catch (error) {
-    return { action: 'privacy_off', ok: false, changed: false, state: 'privacy_on', code: 'privacy_off_failed', message: `关掉隐私屏遮罩失败：${redact(error?.message || error, null)}` };
+  if (childAlive) {
+    try { child.kill('SIGTERM'); } catch (error) {
+      return { action: 'privacy_off', ok: false, changed: false, state: 'privacy_on', code: 'privacy_off_failed', message: `关掉隐私屏遮罩失败：${redact(error?.message || error, null)}` };
+    }
+  }
+  for (const pid of stalePids) {
+    try { killPrivacyOverlayPid(pid, deps); } catch { /* 已死也当作关掉 */ }
   }
   state.child = null;
   return { action: 'privacy_off', ok: true, changed: true, state: 'privacy_off', code: 'privacy_off', message: '已关闭本机隐私屏遮罩。' };
@@ -381,8 +421,32 @@ function privacyStatus(deps = {}) {
   if (platform !== 'darwin') {
     return { action: 'privacy_status', ok: false, changed: false, state: 'unsupported', code: 'unsupported_platform', message: 'dsh_screen_guard 目前只支持 macOS。' };
   }
-  const active = privacyOverlayAlive(privacyStateFor(deps).child);
+  const active = privacyOverlayOn(deps);
   return { action: 'privacy_status', ok: true, changed: false, state: active ? 'privacy_on' : 'privacy_off', code: active ? 'privacy_on' : 'privacy_off', message: active ? '本机隐私屏遮罩开着。' : '本机隐私屏遮罩没开。' };
+}
+
+/**
+ * 插件卸载/HMR 重载时把本模块起的隐私屏 child 收掉。没有它：模块级 state 被新模块重置，
+ * 旧 osascript 仍盖在屏上，status 还报「没开」→ 用户按 Ctrl+Esc 也退不出。ctx.effect 的 cleanup
+ * 是 DSH 在停旧 fiber 时调用的。
+ */
+function installPrivacyLifecycle(ctx, deps = {}) {
+  if (!ctx || typeof ctx.effect !== 'function') return () => {};
+  try {
+    const dispose = ctx.effect(() => () => {
+      const state = privacyStateFor(deps);
+      if (privacyOverlayAlive(state.child)) {
+        try { state.child.kill('SIGTERM'); } catch { /* 已死 */ }
+      }
+      state.child = null;
+      for (const pid of privacyOverlayPids(deps)) {
+        try { killPrivacyOverlayPid(pid, deps); } catch { /* 已死 */ }
+      }
+    });
+    return typeof dispose === 'function' ? dispose : () => {};
+  } catch {
+    return () => {};
+  }
 }
 
 function taskRelockStateFor(deps = {}) {
@@ -717,7 +781,7 @@ async function humanHandoff(deps = {}) {
       message: `已经在人工接管中（场景：${state.scene || scene}）。请用户操作屏幕；用户说完成后，调用 dsh_screen_guard 的 human_resume 动作。`,
     };
   }
-  const privacyBefore = privacyOverlayAlive(privacyStateFor(deps).child);
+  const privacyBefore = privacyOverlayOn(deps);
   const relockAgents = [...taskRelockEntriesFor(deps)]
     .filter(([, record]) => record && record.pending === true)
     .map(([key]) => key);
@@ -1147,6 +1211,7 @@ function registerScreenGuardTool(ctx, deps = {}) {
 function installScreenGuard(ctx, deps = {}) {
   const registered = registerScreenGuardTool(ctx, deps);
   if (registered === false) return false;
+  installPrivacyLifecycle(ctx, deps);
   installTaskEndRelock(ctx, deps);
   installAutoUnlock(ctx, deps);
   installHumanTakeoverHotkey(ctx, deps);
@@ -1175,6 +1240,7 @@ module.exports = {
   humanResume,
   handleHumanTakeoverHotkeyPress,
   installHumanTakeoverHotkey,
+  installPrivacyLifecycle,
   installAutoUnlock,
   installScreenGuard,
   installTaskEndRelock,
@@ -1186,11 +1252,14 @@ module.exports = {
   privacyOff,
   privacyOn,
   privacyStatus,
+  privacyOverlayOn,
+  privacyOverlayPids,
   quoteAppleScriptString,
   readScreenPassword,
   registerScreenGuardTool,
   runProcess,
   screenGuardStatus,
+  scanPrivacyOverlayPids,
   startHumanTakeoverHotkey,
   startPrivacyOverlay,
   stopHumanTakeoverHotkey,
