@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-plugin-auto-unlock
+      name: "@local/dsh-plugin-auto-unlock"
+      config: {}

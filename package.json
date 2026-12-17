@@ -1,0 +1,24 @@
+{
+  "name": "@local/dsh-plugin-auto-unlock",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DSH Host-only bundle: 锁屏一键解锁与隐私屏（自用）",
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
