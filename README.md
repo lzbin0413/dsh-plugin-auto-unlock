@@ -1,20 +1,23 @@
 # dsh-plugin-auto-unlock
 
-DSH Host-only bundle 代码仓。
+DSH Host-only bundle。仅支持 macOS 登录后的用户锁屏（不是 FileVault 开机解锁）。在对话里让 Agent 调 `dsh_screen_guard` 工具：先 `status`，首次用 `enroll` 在用户本机隐藏输入框输一次屏幕密码，存入钥匙串 `ai.dsh.screen-guard`。
 
-- 设计真源：`README.md`（设计页待写）
-- 状态：**骨架**。未安装、未在真机验证；实现是从上游 PR #119 的参考文件原样拷入的候选稿。
+## 工具
+
+注册 `dsh_screen_guard`，动作：`status` / `enroll` / `unlock` / `lock` / `privacy_on` / `privacy_off` / `privacy_status`。
+
+- `enroll`：在用户本人面前弹隐藏输入框，把屏幕密码一次存进 macOS 钥匙串的 `ai.dsh.screen-guard` 专用条目。密码不走对话，也不作为工具参数。
+- `unlock`：读取该条目并输入；默认 `relock_on_task_end: true`，这个 Agent 的 `agent/status` 变为 idle 时先关隐私屏再锁屏。
+- `privacy_on`：给每块显示器盖黑色置顶遮罩；`privacy_off` 收起。遮罩是否对截屏工具不可见、无障碍状态是否仍可用，未在真机验证。
 
 ## 文件
 
 - `index.js`：bundle 入口，`apply(ctx)` 调 `installScreenGuard(ctx)`。
-- `src/screen-guard.cjs`：参考实现（612 行，来自 WNLUO/dsh-mobile-plugin PR #119 的 `lib/mobile/screen-guard.js`，原样）。
+- `src/screen-guard.cjs`：参考实现（改自 WNLUO/dsh-mobile-plugin PR #119 的 `lib/mobile/screen-guard.js`，已加本地 defineTool 兼容层并修订说明）。
 - `cordis.patch.yml`：插入 `dsh-plugin-auto-unlock` 的 patch。
 - `package.json`：`@local/dsh-plugin-auto-unlock` 0.1.0，`engines.dsh: ^0.3.0-rc.3`。
+- `locale/`：中英文显示元数据；`icon.svg`：插件图标。
 
-## 还没做
+## 状态
 
-- 设计页还没写。
-- locale / detail docs / icon 等 bundle 元数据尚未补。
-- `@deepseek-ai/dsh-tools` 的解析、真机锁屏与隐私屏效果都没验证。
-- 未安装（安装动作是 `plugin_manager` 的 `install_bundle`，`target` 传本目录绝对路径）。
+v0.1.0：显示元数据已补，已在本机 desktop profile 用 `plugin_manager` 的 `install_bundle` 试装（`include:dsh-plugin-auto-unlock`，enabled，fiberPhase active）。已实测 `dsh_screen_guard` 的 `status`、`privacy_status` 只读动作；`enroll` / `unlock` / `lock` / `privacy_on` / `privacy_off` 未实测。无浏览器控制，Plugin Manager 页面渲染未验证。撤销已存密码：钥匙串访问里搜 `ai.dsh.screen-guard` 删除。

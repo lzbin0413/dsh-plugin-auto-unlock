@@ -48,8 +48,8 @@ const LOCK_SCREEN_SCRIPT = [
 ].join('\n');
 
 // 隐私屏：用 macOS 自带的 JXA + AppKit 在每块显示器上盖一层黑色无边框置顶窗。
-// 不需要编译原生 helper；child 一直跑 osascript，杀掉它就恢复。NSWindowSharingNone 让这层窗
-// 尽量不进入系统截屏（是否能被 ScreenCaptureKit 看见要在真机验），计算机操作改用可访问性树即可。
+// 不需要编译原生 helper；child 一直跑 osascript，杀掉它就恢复。NSWindowSharingNone 想让这层窗
+// 尽量不进入系统截屏（是否能被 ScreenCaptureKit 看见要在真机验），可访问性树是否仍可用也未验。
 const PRIVACY_OVERLAY_JXA = [
   'ObjC.import("AppKit");',
   'var app = $.NSApplication.sharedApplication;',
@@ -81,7 +81,7 @@ const privacyState = { child: null };
 const taskRelockState = { pending: false, agentId: null, lastResult: null };
 
 const NOT_CONFIGURED_MESSAGE = '还没有配置屏幕密码（macOS 钥匙串的 ai.dsh.screen-guard 专用条目）。'
-  + '请让用户调用 dsh_screen_guard 的 enroll 动作：会在他本人面前弹隐藏输入框，输入一次后存进这个专用条目，'
+  + '请调用 dsh_screen_guard 的 enroll 动作（会在用户本人面前弹隐藏输入框，需要用户本人输入）：输入一次后存进这个专用条目，'
   + '以后 unlock 会自动读取并键入。不要把密码发到对话里。';
 const ENROLL_PROMPT = '请输入这台 Mac 的锁屏密码。它只会存进钥匙串的 ai.dsh.screen-guard 专用条目，不会显示，也不会进入对话。';
 
@@ -310,7 +310,7 @@ async function privacyOn(deps = {}) {
   if (typeof started.child.once === 'function') {
     started.child.once('exit', () => { if (state.child === started.child) state.child = null; });
   }
-  return { action: 'privacy_on', ok: true, changed: true, state: 'privacy_on', code: 'privacy_on', message: '已开启本机隐私屏：每块显示器上盖了黑色置顶遮罩（AppKit helper）。' };
+  return { action: 'privacy_on', ok: true, changed: true, state: 'privacy_on', code: 'privacy_on', message: '已开启本机隐私屏：每块显示器上盖了黑色置顶遮罩。' };
 }
 
 async function privacyOff(deps = {}) {
@@ -437,8 +437,9 @@ async function screenGuardStatus(deps = {}) {
     code: locked ? (configured ? 'locked_configured' : 'locked_not_configured') : 'unlocked',
     relockPending,
     message: locked
-      ? (configured ? '屏幕已锁，已配置一键解锁。' : NOT_CONFIGURED_MESSAGE)
-      : (relockPending ? '屏幕当前未锁定；任务结束回锁已就绪。' : '屏幕当前未锁定。'),
+      ? (configured ? '屏幕已锁，已配置一键解锁；可调用 dsh_screen_guard 的 unlock 动作。' : NOT_CONFIGURED_MESSAGE)
+      : (configured ? '屏幕当前未锁定；已配置屏幕密码。' : '屏幕当前未锁定；还没有配置屏幕密码。')
+        + (relockPending ? '任务结束回锁已就绪。' : ''),
   };
 }
 
@@ -510,13 +511,41 @@ async function lockScreen(deps = {}) {
 }
 
 /**
- * 挂 dsh_screen_guard。deps.defineTool 只是单测注入点；真机由宿主的 @deepseek-ai/dsh-tools 定义。
+ * 本机 bundle 的 defineTool 兼容层。
+ * 直接从 GitHub 目录跑时 require('@deepseek-ai/dsh-tools') 解析不到（该包只在宿主内部），
+ * 这里按 dsh-tools defineTool 的产物形状构造同样的 ToolDefinition：参数 DSL 的 required
+ * 提成 JSON Schema 的 required 数组，其余字段原样留在 properties 中。
+ */
+function localDefineTool(options) {
+  const properties = {};
+  const required = [];
+  for (const [key, field] of Object.entries(options.parameters || {})) {
+    const { required: isRequired, ...schema } = field;
+    properties[key] = schema;
+    if (isRequired === true) required.push(key);
+  }
+  return {
+    name: options.name,
+    description: options.description,
+    parameters: { type: 'object', properties, ...(required.length ? { required } : {}) },
+    output: {
+      schema: options.output.schema,
+      render: options.output.render,
+    },
+    execute: options.execute,
+  };
+}
+
+/**
+ * 挂 dsh_screen_guard。deps.defineTool 只是单测注入点；真机优先用宿主的 @deepseek-ai/dsh-tools，
+ * 解析不到时用本文件里的 localDefineTool 兼容层。
  */
 function registerScreenGuardTool(ctx, deps = {}) {
   let defineTool = deps.defineTool;
   if (typeof defineTool !== 'function') {
-    ({ defineTool } = require('@deepseek-ai/dsh-tools'));
+    try { ({ defineTool } = require('@deepseek-ai/dsh-tools')); } catch { /* 本地 bundle 用下面的兼容层 */ }
   }
+  if (typeof defineTool !== 'function') defineTool = localDefineTool;
   let tools = null;
   try { tools = ctx.tools ?? null; } catch (error) {
     if (!String(error?.message || error).includes('without inject')) throw error;
@@ -528,7 +557,7 @@ function registerScreenGuardTool(ctx, deps = {}) {
     description: 'macOS-only opt-in screen unlock helper. Use only after a computer-use call reports sessionLocked true or SESSION_LOCKED, and only when the user has set this up. '
       + 'The user must first set it up with action enroll: a local hidden-answer dialog asks them once and stores the screen password (via stdin) in the dedicated macOS Keychain item ai.dsh.screen-guard; every later unlock reads it and types automatically. This tool never accepts or returns a password. '
       + 'Actions: status reports locked/unlocked and whether configured; enroll asks the user locally, once, for the screen password (never pass a password as an argument); unlock wakes the display, types the saved password at the macOS lock screen and verifies the state again; lock locks the screen again after you finish. '
-      + 'privacy_on covers every display with a local always-on-top black AppKit overlay (no screenshot/vision; accessibility state still works), privacy_status reports whether that overlay is on, and privacy_off removes it. '
+      + 'privacy_on covers every display with a local always-on-top black AppKit overlay (screen-capture invisibility has not been verified), privacy_status reports whether that overlay is on, and privacy_off removes it. '
       + 'After unlock, read a fresh computer-use state before UI actions. If relock_on_task_end is true (the default), a pending task-end re-lock is remembered for this Agent: when its agent/status becomes idle (the turn finishes or exits), it first removes the privacy overlay and then locks the screen. There is no countdown or time limit. Call lock at any time to re-lock immediately. Call privacy_on only when the user wants the screen hidden; call privacy_off before handing the screen back.',
     parameters: {
       action: {
@@ -539,6 +568,7 @@ function registerScreenGuardTool(ctx, deps = {}) {
       },
       relock_on_task_end: {
         type: 'boolean',
+        default: true,
         description: 'unlock only: default true. After unlock, remember a pending task-end re-lock for this Agent; when its agent/status becomes idle (turn done or exited), close the privacy overlay and send the lock shortcut. There is no time limit. Set false to skip that and call lock yourself.',
       },
     },
