@@ -3,3 +3,5 @@
       name: "@local/dsh-plugin-auto-unlock"
       config:
         autoUnlockOnCua: true
+        yieldHotkey: Control+Escape
+        yieldIdleMs: 300000

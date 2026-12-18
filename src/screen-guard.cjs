@@ -29,6 +29,7 @@ const SCREEN_GUARD_SERVICE = 'ai.dsh.screen-guard';
 const MAC_OSASCRIPT = '/usr/bin/osascript';
 const MAC_SECURITY = '/usr/bin/security';
 const MAC_CAFFEINATE = '/usr/bin/caffeinate';
+const MAC_IOREG = '/usr/sbin/ioreg';
 const MAC_SWIFTC = '/usr/bin/swiftc';
 const DEFAULT_TIMEOUT_MS = 3000;
 const POLL_ATTEMPTS = 15;
@@ -98,7 +99,6 @@ const privacyState = { child: null };
 // 无 agentId 的手工调用用空字符串当 key。
 const taskRelockState = { byAgent: new Map(), lastResult: null };
 const AUTO_UNLOCK_TOOL = 'cua_run_code';
-const ESCAPE_TAKEOVER_SCENE = 'escape';
 const ESCAPE_MONITOR_READY_PREFIX = 'DSH_ESCAPE_MONITOR_READY';
 const ESCAPE_KEY_LINE = 'DSH_ESCAPE_KEY';
 const ESCAPE_DOUBLE_TAP_MS = 1500;
@@ -124,6 +124,39 @@ const humanHandoffState = {
   startedAt: null,
   privacyBefore: false,
   relockAgents: [],
+};
+
+// v0.7.0 让位模式：主人中途回来，想自己用电脑又不打断 AI。
+// 进入：隐私屏开着时双 Esc（lock 确认 → 撤隐私屏 → 进让位）。期间 cua_run_code 在闸门处 await 排队（不 deny、不丢任务）；
+// 退出：①全局恢复热键（默认 Control+Escape）②检测到 HID 闲置达到 yieldIdleMs（默认 5 分钟）自动接回。
+// 退出动作：重新盖隐私屏 → 恢复闸门与任务结束回锁 → 排队调用继续（屏幕锁着就走既有自动解锁）。
+const DEFAULT_YIELD_HOTKEY = 'Control+Escape';
+const YIELD_TAKEOVER_SCENE = 'yield';
+const YIELD_HOTKEY_READY_PREFIX = 'DSH_HOTKEY_READY';
+const YIELD_HOTKEY_PRESSED_LINE = 'DSH_HOTKEY_PRESSED';
+const YIELD_HOTKEY_START_TIMEOUT_MS = 5000;
+const YIELD_HOTKEY_COMPILE_TIMEOUT_MS = 120000;
+const DEFAULT_YIELD_IDLE_MS = 5 * 60 * 1000;
+const YIELD_IDLE_POLL_MS = 15000;
+const yieldState = {
+  active: false,
+  reason: '',
+  startedAt: null,
+  privacyBefore: false,
+  relockAgents: [],
+  waiters: [],
+  resumeSignal: null,
+  idleTimer: null,
+  lastResult: '',
+};
+const yieldHotkeyState = {
+  status: 'idle',
+  message: '',
+  child: null,
+  accelerator: '',
+  lastPressedAt: null,
+  pressCount: 0,
+  lastResult: '',
 };
 
 const NOT_CONFIGURED_MESSAGE = '还没有配置屏幕密码（macOS 钥匙串的 ai.dsh.screen-guard 专用条目）。'
@@ -532,8 +565,9 @@ function escapeMonitorStatus(deps = {}) {
 }
 
 /**
- * 隐私屏开着时连按两下 Esc 的第二个 keydown：先锁屏并确认锁上，才撤隐私屏、进入人工接管。
- * 顺序颠倒会闪一下桌面；锁不上就什么都不撤。锁屏成功前先记住待回锁的 Agent，humanResume 时可恢复。
+ * 隐私屏开着时连按两下 Esc 的第二个 keydown（v0.7.0 起＝进入让位模式）：
+ * 先锁屏并确认锁上，才撤隐私屏、激活让位态。顺序颠倒会闪一下桌面；锁不上就什么都不撤。
+ * 让位态记录隐私屏/待回锁现场，exitYield（热键或闲置自动）时原样恢复。
  */
 async function handleEscapeTakeover(deps = {}) {
   const handoffState = humanHandoffStateFor(deps);
@@ -541,40 +575,30 @@ async function handleEscapeTakeover(deps = {}) {
   if (handoffState.active === true) {
     return { action: 'escape_takeover', ok: false, changed: false, state: 'human_handoff', code: 'already_human_handoff', handoffActive: true, handoffScene: handoffState.scene || '', message: '已经在人工接管中，不需要再次双 Esc。' };
   }
+  if (yieldStateFor(deps).active === true) {
+    return { action: 'escape_takeover', ok: false, changed: false, state: 'yield', code: 'already_yield', yieldActive: true, message: '已经在让位模式中，不需要再次双 Esc。' };
+  }
   if (!privacyOverlayOn(deps)) {
     state.lastResult = 'privacy_not_on';
     return { action: 'escape_takeover', ok: false, changed: false, state: 'normal', code: 'privacy_not_on', message: '隐私屏没开着，双 Esc 不触发；普通 Esc 不受影响。' };
   }
-  const relockAgents = [...taskRelockEntriesFor(deps)]
-    .filter(([, record]) => record && record.pending === true)
-    .map(([key]) => key);
-  const locked = await lockScreen(deps);
-  if (!locked.ok) {
-    state.lastResult = 'lock_failed';
-    return { ...locked, action: 'escape_takeover', code: 'escape_lock_failed', message: `按了两次 Esc，但锁屏没发出去：${locked.message}` };
+  const verified = await lockScreenVerified({ ...deps, preserveTaskRelock: true });
+  if (!verified.ok) {
+    state.lastResult = verified.code === 'lock_failed' ? 'lock_failed' : 'lock_unverified';
+    return {
+      action: 'escape_takeover', ok: false, changed: false, state: 'unknown',
+      code: verified.code === 'lock_failed' ? 'escape_lock_failed' : 'escape_lock_unverified',
+      message: `按了两次 Esc，但${verified.code === 'lock_failed' ? '锁屏没发出去' : '没确认到锁屏'}：${verified.message}为防偷看，隐私屏没撤。`,
+    };
   }
-  const sleep = deps.sleep || ((ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)));
-  const attempts = deps.pollAttempts || POLL_ATTEMPTS;
-  const interval = deps.pollIntervalMs == null ? POLL_INTERVAL_MS : deps.pollIntervalMs;
-  let after = null;
-  let verified = false;
-  for (let i = 0; i < attempts; i += 1) {
-    await sleep(interval);
-    try { after = await getScreenState(deps); } catch { after = null; }
-    if (after && after.locked === true) { verified = true; break; }
-  }
-  if (!verified) {
-    state.lastResult = 'lock_unverified';
-    return { action: 'escape_takeover', ok: false, changed: false, state: 'unknown', code: 'escape_lock_unverified', message: '已按两次 Esc 并发送锁屏快捷键，但没确认到锁屏；为防偷看，隐私屏没撤。' };
-  }
-  const result = await humanHandoff({ ...deps, agentId: null, scene: ESCAPE_TAKEOVER_SCENE, reason: 'double_escape' });
-  if (result && result.handoffActive === true) {
-    handoffState.relockAgents = relockAgents;
-    state.lastResult = 'escape_takeover';
-    return { ...result, action: 'escape_takeover', code: 'escape_takeover', message: `已锁屏并退出隐私屏，进入人工接管（场景：${ESCAPE_TAKEOVER_SCENE}）。主人自己输密码解锁；误触就停在锁屏。` };
-  }
-  state.lastResult = 'handoff_failed';
-  return { action: 'escape_takeover', ok: false, changed: false, state: 'unknown', code: 'escape_handoff_failed', message: '已锁屏，但进入人工接管失败。' };
+  const yieldView = await activateYield(deps, 'double_escape');
+  state.lastResult = 'escape_yield';
+  return {
+    action: 'escape_takeover', ok: true, changed: true, state: 'yield',
+    yieldActive: true, code: 'escape_yield', waiting: yieldView.waiting,
+    message: '已锁屏并收起隐私屏，进入让位模式：你可以自己输密码用电脑，AI 的电脑操作会排队等你用完。'
+      + '按 Control+Escape（或配置的让位恢复热键）立刻接回；闲置达到设定时间也会自动接回。误触就停在锁屏。',
+  };
 }
 
 /** 每次 Esc keydown 都进这里：只有隐私屏开着才计时，1.5 秒内第二下触发接管。 */
@@ -806,6 +830,408 @@ async function humanResume(deps = {}) {
   };
 }
 
+// ===================== 让位模式（v0.7.0）=====================
+// 场景：AI 盖着隐私屏干活时主人中途回来，双 Esc 锁屏让位：主人自己输密码进去用电脑，
+// AI 的 cua_run_code 在闸门处排队等待（不报错、不丢任务）；主人走后（热键或闲置自动）重新盖隐私屏接回。
+
+function yieldStateFor(deps = {}) {
+  return deps.yieldState || yieldState;
+}
+
+function yieldHotkeyStateFor(deps = {}) {
+  return deps.yieldHotkeyState || yieldHotkeyState;
+}
+
+function yieldHotkeySpec(deps = {}) {
+  const raw = deps.yieldHotkey;
+  if (raw === undefined) return DEFAULT_YIELD_HOTKEY;
+  if (raw === null) return '';
+  return String(raw).trim();
+}
+
+const YIELD_HOTKEY_MODIFIERS = Object.freeze({
+  control: 4096,
+  ctrl: 4096,
+  option: 2048,
+  alt: 2048,
+  shift: 512,
+  command: 256,
+  cmd: 256,
+});
+// macOS Carbon 虚拟键码（Events.h）。字母按 ANSI 键盘位置，不是字母顺序。
+const YIELD_HOTKEY_KEY_CODES = Object.freeze({
+  escape: 53, esc: 53, tab: 48, space: 49, return: 36, enter: 36, delete: 51, backspace: 51,
+  arrowleft: 123, left: 123, arrowright: 124, right: 124, arrowdown: 125, down: 125,
+  arrowup: 126, up: 126, home: 115, end: 119, pageup: 116, pagedown: 121,
+  f1: 122, f2: 120, f3: 99, f4: 118, f5: 96, f6: 97, f7: 98, f8: 100, f9: 101,
+  f10: 109, f11: 103, f12: 111,
+  a: 0, s: 1, d: 2, f: 3, h: 4, g: 5, z: 6, x: 7, c: 8, v: 9, b: 11, q: 12,
+  w: 13, e: 14, r: 15, y: 16, t: 17, o: 31, u: 32, i: 34, p: 35, l: 37, j: 38,
+  k: 40, n: 45, m: 46, 1: 18, 2: 19, 3: 20, 4: 21, 5: 23, 6: 22, 7: 26, 8: 28,
+  9: 25, 0: 29, minus: 27, '-': 27, '=': 24, equal: 24, '[': 33, ']': 30,
+  '\\': 42, ';': 41, "'": 39, ',': 43, '.': 47, '/': 44, '`': 50,
+});
+
+/** 把 `Control+Escape` 解析成 Carbon keyCode + modifiers；至少带 Control/Option/Command 之一。 */
+function parseYieldHotkey(accelerator) {
+  const text = String(accelerator == null ? '' : accelerator).trim();
+  if (!text) {
+    return { ok: false, code: 'hotkey_empty', message: '未配置让位恢复热键（yieldHotkey 为空）。' };
+  }
+  let modifiers = 0;
+  let keyCode = null;
+  for (const rawToken of text.split('+')) {
+    const token = rawToken.trim();
+    if (!token) continue;
+    const lower = token.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(YIELD_HOTKEY_MODIFIERS, lower)) {
+      modifiers |= YIELD_HOTKEY_MODIFIERS[lower];
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(YIELD_HOTKEY_KEY_CODES, lower)) {
+      return { ok: false, code: 'invalid_hotkey', message: `无法识别让位恢复热键里的键名：${token}` };
+    }
+    if (keyCode !== null) {
+      return { ok: false, code: 'invalid_hotkey', message: '让位恢复热键只能包含一个主键。' };
+    }
+    keyCode = YIELD_HOTKEY_KEY_CODES[lower];
+  }
+  if (keyCode === null) {
+    return { ok: false, code: 'invalid_hotkey', message: '让位恢复热键缺少主键（例：Control+Escape）。' };
+  }
+  if ((modifiers & (4096 | 2048 | 256)) === 0) {
+    return { ok: false, code: 'invalid_hotkey', message: '让位恢复热键至少要带 Control、Option 或 Command 之一，避免抢走普通按键。' };
+  }
+  return { ok: true, keyCode, modifiers };
+}
+
+function yieldStatus(deps = {}) {
+  const state = yieldStateFor(deps);
+  return {
+    active: state.active === true,
+    reason: state.reason || '',
+    startedAt: state.startedAt || null,
+    waiting: Array.isArray(state.waiters) ? state.waiters.length : 0,
+  };
+}
+
+function yieldHotkeyStatusView(deps = {}) {
+  const state = yieldHotkeyStateFor(deps);
+  const accelerator = yieldHotkeySpec(deps);
+  const enabled = accelerator !== '';
+  const status = enabled ? (state.status || 'idle') : 'disabled';
+  return { enabled, accelerator, status, registered: status === 'registered', message: state.message || '' };
+}
+
+/** 读 HIDIdleTime（ioreg，纳秒）→ 毫秒；读不到返回 null，不猜。 */
+async function readHidIdleMs(deps = {}) {
+  const run = deps.run || runProcess;
+  const result = await invoke(run, MAC_IOREG, ['-c', 'IOHIDSystem'], { timeoutMs: 3000 });
+  if (result.code !== 0) return null;
+  const match = `${result.stdout || ''}\n${result.stderr || ''}`.match(/"HIDIdleTime"\s*=\s*(\d+)/);
+  if (!match) return null;
+  const ns = Number(match[1]);
+  return Number.isFinite(ns) ? ns / 1e6 : null;
+}
+
+/** 锁屏并轮询确认 locked===true；锁不上或确认不到都返回 ok:false，调用方不得撤隐私屏。 */
+async function lockScreenVerified(deps = {}) {
+  const locked = await lockScreen(deps, { preserveTaskRelock: deps.preserveTaskRelock === true });
+  if (!locked.ok) return { ok: false, code: 'lock_failed', message: locked.message };
+  const sleep = deps.sleep || ((ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)));
+  const attempts = deps.pollAttempts || POLL_ATTEMPTS;
+  const interval = deps.pollIntervalMs == null ? POLL_INTERVAL_MS : deps.pollIntervalMs;
+  for (let i = 0; i < attempts; i += 1) {
+    await sleep(interval);
+    let after = null;
+    try { after = await getScreenState(deps); } catch { after = null; }
+    if (after && after.locked === true) return { ok: true };
+  }
+  return { ok: false, code: 'lock_unverified', message: '已发送锁屏快捷键，但没确认到锁屏。' };
+}
+
+/**
+ * 激活让位态（不负责锁屏，锁屏由调用方先完成并验证）：
+ * 记下隐私屏/待回锁现场 → 清回锁 pending → 撤隐私屏 → 启动闲置自动接回监听。
+ */
+async function activateYield(deps = {}, reason = 'double_escape') {
+  const state = yieldStateFor(deps);
+  state.privacyBefore = privacyOverlayOn(deps);
+  state.relockAgents = [...taskRelockEntriesFor(deps)]
+    .filter(([, record]) => record && record.pending === true)
+    .map(([key]) => key);
+  state.active = true;
+  state.reason = String(reason || '').slice(0, 200);
+  state.startedAt = Date.now();
+  state.waiters = [];
+  state.resumeSignal = null;
+  state.lastResult = '';
+  clearTaskRelock(deps, { all: true });
+  if (state.privacyBefore) await privacyOff(deps);
+  startYieldIdleWatch(deps);
+  return yieldStatus(deps);
+}
+
+/** 手动进入让位：隐私屏必须开着 → 锁屏确认 → 激活让位态。 */
+async function enterYield(deps = {}) {
+  const platform = deps.platform || process.platform;
+  if (platform !== 'darwin') {
+    return { action: 'yield_enter', ok: false, changed: false, state: 'unsupported', code: 'unsupported_platform', message: 'dsh_screen_guard 目前只支持 macOS。' };
+  }
+  const state = yieldStateFor(deps);
+  if (state.active === true) {
+    return { action: 'yield_enter', ok: true, changed: false, state: 'yield', yieldActive: true, code: 'already_yield', message: '已经在让位模式中。' };
+  }
+  if (humanHandoffStateFor(deps).active === true) {
+    return { action: 'yield_enter', ok: false, changed: false, state: 'human_handoff', code: 'human_handoff_active', message: '人工接管中不能进入让位模式；先 human_resume。' };
+  }
+  if (!privacyOverlayOn(deps)) {
+    return { action: 'yield_enter', ok: false, changed: false, state: 'normal', code: 'privacy_not_on', message: '隐私屏没开着，不能进入让位模式（双 Esc 让位只在隐私屏开着时生效）。' };
+  }
+  const verified = await lockScreenVerified({ ...deps, preserveTaskRelock: true });
+  if (!verified.ok) {
+    return { action: 'yield_enter', ok: false, changed: false, state: 'unknown', code: verified.code === 'lock_failed' ? 'yield_lock_failed' : 'yield_lock_unverified', message: `没进入让位模式：${verified.message}为防偷看，隐私屏没撤。` };
+  }
+  await activateYield(deps, deps.reason || 'manual');
+  return {
+    action: 'yield_enter', ok: true, changed: true, state: 'yield', yieldActive: true, code: 'yield_entered',
+    message: '已锁屏并收起隐私屏，进入让位模式：你可以自己输密码用电脑；AI 的电脑操作会排队等你用完。'
+      + '按 Control+Escape（或配置的让位恢复热键）立刻接回；闲置达到设定时间也会自动接回。',
+  };
+}
+
+/** 闸门排队：让位态中的 cua_run_code 在这里等，exitYield 时一次性放行。 */
+function waitWhileYielding(deps = {}) {
+  const state = yieldStateFor(deps);
+  if (state.active !== true) return Promise.resolve();
+  return new Promise((resolve) => {
+    state.waiters.push({ resolve, at: Date.now() });
+  });
+}
+
+/** 退出让位：恢复隐私屏与回锁 pending，放行全部排队调用，屏幕锁着时闸门后续会自动解锁。 */
+async function exitYield(deps = {}, reason = 'manual') {
+  const state = yieldStateFor(deps);
+  if (state.active !== true) {
+    return { action: 'yield_exit', ok: false, changed: false, state: 'normal', yieldActive: false, code: 'not_yielding', message: '当前不在让位模式。' };
+  }
+  stopYieldIdleWatch(deps);
+  const privacyBefore = state.privacyBefore === true;
+  const relockAgents = Array.isArray(state.relockAgents) ? state.relockAgents.slice() : [];
+  const waiters = Array.isArray(state.waiters) ? state.waiters.splice(0) : [];
+  state.active = false;
+  state.reason = '';
+  state.startedAt = null;
+  state.privacyBefore = false;
+  state.relockAgents = [];
+  state.lastResult = String(reason || 'manual');
+  let coverResult = null;
+  if (privacyBefore) coverResult = await privacyOn(deps);
+  for (const id of relockAgents) markTaskRelockPending({ ...deps, agentId: id });
+  for (const waiter of waiters) {
+    try { waiter.resolve(); } catch { /* 排队方已取消也不影响其他放行 */ }
+  }
+  const privacyNote = privacyBefore
+    ? (coverResult && coverResult.ok === false ? `隐私屏没恢复（${coverResult.message || coverResult.code || '未知原因'}）。` : '隐私屏已恢复。')
+    : '';
+  return {
+    action: 'yield_exit', ok: true, changed: true, state: 'normal', yieldActive: false, code: 'yield_resumed',
+    reason: state.lastResult, queued: waiters.length, privacyRestored: privacyBefore ? coverResult?.ok === true : null,
+    message: `已接回（退出原因：${state.lastResult}）。${privacyNote}排队的 ${waiters.length} 个电脑操作继续执行；屏幕若锁着会自动先解锁。`
+      + (relockAgents.length > 0 ? '让位前的任务结束回锁也已恢复。' : ''),
+  };
+}
+
+/** 闲置轮询回调：HIDIdleTime 达到阈值就自动接回。阈值 ≤0 表示关闭自动接回。 */
+async function maybeAutoResumeFromIdle(deps = {}, thresholdMs = DEFAULT_YIELD_IDLE_MS) {
+  const state = yieldStateFor(deps);
+  if (state.active !== true || !(thresholdMs > 0)) return null;
+  const idleMs = await readHidIdleMs(deps);
+  if (idleMs === null || idleMs < thresholdMs) return null;
+  return exitYield(deps, 'idle');
+}
+
+function startYieldIdleWatch(deps = {}) {
+  const state = yieldStateFor(deps);
+  stopYieldIdleWatch(deps);
+  const thresholdMs = deps.yieldIdleMs === undefined ? DEFAULT_YIELD_IDLE_MS : deps.yieldIdleMs;
+  if (!(thresholdMs > 0)) return;
+  const setTimer = deps.setInterval || setInterval;
+  state.idleTimer = setTimer(() => {
+    maybeAutoResumeFromIdle(deps, thresholdMs).catch(() => {});
+  }, deps.yieldIdlePollMs || YIELD_IDLE_POLL_MS);
+  if (state.idleTimer && typeof state.idleTimer.unref === 'function') state.idleTimer.unref();
+}
+
+function stopYieldIdleWatch(deps = {}) {
+  const state = yieldStateFor(deps);
+  if (!state.idleTimer) return;
+  const clearTimer = deps.clearInterval || clearInterval;
+  try { clearTimer(state.idleTimer); } catch { /* 已清 */ }
+  state.idleTimer = null;
+}
+
+async function resolveYieldHotkeyHelperBinary(deps = {}) {
+  if (deps.yieldHotkeyHelperBinary) return deps.yieldHotkeyHelperBinary;
+  const source = deps.yieldHotkeyHelperSource || path.join(__dirname, 'yield-hotkey.swift');
+  const info = fs.statSync(source);
+  const hash = crypto.createHash('sha1')
+    .update(`${source}:${info.size}:${info.mtimeMs}:${process.arch}`)
+    .digest('hex')
+    .slice(0, 16);
+  const binary = path.join(os.tmpdir(), `dsh-screen-guard-yield-hotkey-${hash}`);
+  if (!fs.existsSync(binary)) {
+    const run = deps.run || runProcess;
+    const built = await run(MAC_SWIFTC, ['-O', source, '-o', binary], { timeoutMs: YIELD_HOTKEY_COMPILE_TIMEOUT_MS });
+    if (built.code !== 0) throw new Error(`swiftc exit ${built.code}: ${String(built.stderr || built.stdout || '').slice(0, 300)}`);
+  }
+  return binary;
+}
+
+/** 常驻注册全局让位恢复热键（Carbon RegisterEventHotKey，无需辅助功能权限、不吞键）。 */
+async function startYieldHotkey(deps = {}) {
+  const state = yieldHotkeyStateFor(deps);
+  const accelerator = yieldHotkeySpec(deps);
+  state.accelerator = accelerator;
+  if (!accelerator) {
+    state.status = 'disabled';
+    state.message = '让位恢复热键已关闭（yieldHotkey 为空）。';
+    return false;
+  }
+  const parsed = parseYieldHotkey(accelerator);
+  if (!parsed.ok) {
+    state.status = 'invalid';
+    state.message = parsed.message;
+    return false;
+  }
+  if (state.status === 'registered' && state.child) return true;
+  state.status = 'starting';
+  state.message = `正在注册让位恢复热键 ${accelerator}...`;
+  let binary;
+  try {
+    binary = await (deps.resolveYieldHotkeyHelper || resolveYieldHotkeyHelperBinary)(deps);
+  } catch (error) {
+    state.status = 'unavailable';
+    state.message = `让位恢复热键不可用：${String(error?.message || error).slice(0, 300)}`;
+    return false;
+  }
+  let child;
+  try {
+    child = (deps.spawnYieldHotkeyHelper || spawn)(binary, [String(parsed.keyCode), String(parsed.modifiers)], { stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (error) {
+    state.status = 'unavailable';
+    state.message = `让位恢复热键不可用：${String(error?.message || error).slice(0, 300)}`;
+    return false;
+  }
+  state.child = child;
+  return new Promise((resolve) => {
+    let resolved = false;
+    let stderrText = '';
+    let pending = '';
+    const timeout = setTimeout(() => {
+      if (resolved) return;
+      resolved = true;
+      try { child.kill('SIGTERM'); } catch { /* 已退出 */ }
+      state.status = 'unavailable';
+      state.message = '让位恢复热键 helper 启动超时。';
+      resolve(false);
+    }, deps.yieldHotkeyStartTimeoutMs || YIELD_HOTKEY_START_TIMEOUT_MS);
+    const fail = (message) => {
+      if (resolved) return;
+      resolved = true;
+      clearTimeout(timeout);
+      state.status = 'unavailable';
+      state.message = message;
+      resolve(false);
+    };
+    const onLine = (line) => {
+      const text = line.trim();
+      if (text.startsWith(YIELD_HOTKEY_READY_PREFIX)) {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(timeout);
+        state.status = 'registered';
+        state.message = `让位恢复热键已注册：${accelerator}。让位模式中按一下立刻接回。`;
+        resolve(true);
+        return;
+      }
+      if (text === YIELD_HOTKEY_PRESSED_LINE) handleYieldHotkeyPress(deps).catch(() => {});
+    };
+    if (child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        pending += String(chunk);
+        for (let newline = pending.indexOf('\n'); newline >= 0; newline = pending.indexOf('\n')) {
+          onLine(pending.slice(0, newline));
+          pending = pending.slice(newline + 1);
+        }
+      });
+    }
+    if (child.stderr) child.stderr.on('data', (chunk) => { stderrText = (stderrText + String(chunk)).slice(-1000); });
+    if (typeof child.once === 'function') {
+      child.once('error', (error) => fail(`让位恢复热键不可用：${String(error?.message || error).slice(0, 300)}`));
+      child.once('exit', (code, signal) => {
+        if (state.child === child) state.child = null;
+        if (!resolved) fail(`让位恢复热键 helper 退出（code ${code}${signal ? ', signal ' + signal : ''}）${stderrText ? ': ' + stderrText.trim().slice(0, 250) : ''}`);
+        else if (state.status === 'registered') { state.status = 'stopped'; state.message = '让位恢复热键已停止。'; }
+      });
+    }
+  });
+}
+
+/** 热键按下：只在让位态生效——立刻接回；非让位态按了无动作。 */
+async function handleYieldHotkeyPress(deps = {}) {
+  const state = yieldHotkeyStateFor(deps);
+  state.lastPressedAt = Date.now();
+  state.pressCount = (state.pressCount || 0) + 1;
+  try {
+    if (yieldStateFor(deps).active !== true) {
+      state.lastResult = 'not_yielding';
+      return null;
+    }
+    const result = await exitYield(deps, 'hotkey');
+    state.lastResult = result && result.code ? String(result.code) : '';
+    return result;
+  } catch (error) {
+    state.lastResult = 'hotkey_error';
+    state.message = `让位恢复热键处理失败：${String(error?.message || error).slice(0, 300)}`;
+    return null;
+  }
+}
+
+function stopYieldHotkey(deps = {}) {
+  const state = yieldHotkeyStateFor(deps);
+  if (state.child) {
+    try { state.child.kill('SIGTERM'); } catch { /* 已退出 */ }
+    state.child = null;
+  }
+  if (state.status === 'registered' || state.status === 'starting') {
+    state.status = 'stopped';
+    state.message = '让位恢复热键已停止。';
+  }
+}
+
+function installYieldHotkey(ctx, deps = {}) {
+  if (!ctx) return () => {};
+  const start = () => {
+    try {
+      const pending = (deps.startYieldHotkey || startYieldHotkey)(deps);
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch { /* 热键失败不能影响宿主 */ }
+  };
+  const stop = () => stopYieldHotkey(deps);
+  if (typeof ctx.effect === 'function') {
+    try {
+      const dispose = ctx.effect(() => {
+        start();
+        return stop;
+      });
+      return typeof dispose === 'function' ? dispose : stop;
+    } catch { /* fall through */ }
+  }
+  start();
+  return stop;
+}
+
 /**
  * 任务结束回锁：只在同一个 Agent 的一轮走到 idle（答完、退出或被中止）时兑现一次。
  * 没挂 pending 就什么都不做；先关隐私屏，再 lockScreen。没有计时器，任务多久都没关系。
@@ -850,6 +1276,7 @@ async function relockOnTaskEnd(deps = {}) {
 function onAgentStatusForRelock(payload, deps = {}) {
   if (!payload || payload.status !== 'idle' || !payload.agent || !payload.agent.id) return null;
   if (humanHandoffStateFor(deps).active === true) return null;
+  if (yieldStateFor(deps).active === true) return null;
   const id = payload.agent?.id;
   if (!taskRelockStatus({ ...deps, agentId: id }).pending) return null;
   return relockOnTaskEnd({ ...deps, agentId: id });
@@ -873,6 +1300,7 @@ function installTaskEndRelock(ctx, deps = {}) {
  * 只在这个计算机操作工具即将 dispatch 前检查本机锁屏状态：锁着就用现有 unlockScreen（先隐私屏）解锁，
  * 然后放行 next()，原 cua_run_code 就在同一个 tool call 里继续跑；未锁、未配置或任何异常都原样放行。
  * 多个并行 cua_run_code 共用一个 inFlight Promise，只输一次密码。
+ * v0.7.0：让位态中不 deny、不解锁——在这里 await 排队，exitYield 放行后再走原流程（屏幕锁着照样自动解锁）。
  */
 function createAutoUnlockGate(deps = {}) {
   let inFlight = null;
@@ -892,6 +1320,11 @@ function createAutoUnlockGate(deps = {}) {
     if (!exec || exec.name !== AUTO_UNLOCK_TOOL) return next();
     if (exec.signal && exec.signal.aborted) return { kind: 'cancel' };
     if (humanHandoffStateFor(deps).active === true) return { kind: 'deny', reason: humanHandoffDenyReason(deps) };
+    // 让位态：主人正在用电脑，排队等接回；与 autoUnlockOnCua 开关无关（保护人优先于自动解锁设置）。
+    if (yieldStateFor(deps).active === true) {
+      await waitWhileYielding(deps);
+      if (exec.signal && exec.signal.aborted) return { kind: 'cancel' };
+    }
     if (deps.autoUnlockOnCua === false) return next();
 
     let result = null;
@@ -930,27 +1363,51 @@ async function screenGuardStatus(deps = {}) {
     return { action: 'status', ok: true, changed: false, state: 'unsupported', configured: false, code: 'unsupported_platform', message: 'dsh_screen_guard 目前只支持 macOS。' };
   }
   const handoff = humanHandoffStatus(deps);
+  const yieldView = yieldStatus(deps);
+  const yieldHotkey = yieldHotkeyStatusView(deps);
   const escapeMonitor = escapeMonitorStatus(deps);
   const escapeFields = {
     escapeMonitorStatus: escapeMonitor.status,
     escapeMonitorRegistered: escapeMonitor.registered,
     escapeMonitorMessage: escapeMonitor.message,
   };
+  const yieldFields = {
+    yieldActive: yieldView.active,
+    yieldReason: yieldView.reason,
+    yieldStartedAt: yieldView.startedAt,
+    yieldWaiting: yieldView.waiting,
+    yieldHotkeyEnabled: yieldHotkey.enabled,
+    yieldHotkeyAccelerator: yieldHotkey.accelerator,
+    yieldHotkeyStatus: yieldHotkey.status,
+    yieldHotkeyRegistered: yieldHotkey.registered,
+  };
   const escapeNote = escapeMonitor.status === 'registered'
-    ? ' 隐私屏期间连按两下 Esc：立刻锁屏并进入人工接管。'
+    ? ' 隐私屏期间连按两下 Esc：立刻锁屏并进入让位模式（AI 操作排队，主人先用电脑）。'
     : (escapeMonitor.status === 'unavailable' ? ` 隐私屏双 Esc 监听未生效：${escapeMonitor.message}` : '');
+  const yieldHotkeyNote = yieldView.active
+    ? (yieldHotkey.registered ? ` 按 ${yieldHotkey.accelerator} 立刻接回；` : ' 恢复热键未生效，只能等闲置自动接回或手动 yield_exit；')
+    : '';
   const configured = (await readScreenPassword(deps)) !== null;
   if (handoff.active) {
     return {
       action: 'status', ok: true, changed: false, state: 'human_handoff', configured,
       handoffActive: true, handoffScene: handoff.scene, code: 'human_handoff',
-      ...escapeFields,
+      ...escapeFields, ...yieldFields,
       message: `当前处于人工接管中（场景：${handoff.scene || 'unspecified'}）。请用户操作屏幕；用户说完成后，调用 dsh_screen_guard 的 human_resume 动作。${escapeNote}`,
+    };
+  }
+  if (yieldView.active) {
+    return {
+      action: 'status', ok: true, changed: false, state: 'yield', configured,
+      handoffActive: false, handoffScene: '', code: 'yield_active',
+      ...escapeFields, ...yieldFields,
+      message: `当前处于让位模式（原因：${yieldView.reason || 'double_escape'}）：主人正在用电脑，AI 的电脑操作排队等待中（${yieldView.waiting} 个）。`
+        + `${yieldHotkeyNote}闲置达到设定时间会自动接回。${escapeNote}`,
     };
   }
   const state = await getScreenState(deps);
   if (!state || state.locked === null) {
-    return { action: 'status', ok: true, changed: false, state: 'unknown', configured, handoffActive: false, handoffScene: '', code: 'state_unknown', ...escapeFields, message: `读不到 macOS 当前控制台会话的锁屏状态；先按 computer-use 的提示确认桌面可用。${escapeNote}` };
+    return { action: 'status', ok: true, changed: false, state: 'unknown', configured, handoffActive: false, handoffScene: '', code: 'state_unknown', ...escapeFields, ...yieldFields, message: `读不到 macOS 当前控制台会话的锁屏状态；先按 computer-use 的提示确认桌面可用。${escapeNote}` };
   }
   const locked = state.locked === true;
   const relockPending = taskRelockStatus(deps).pending;
@@ -963,6 +1420,7 @@ async function screenGuardStatus(deps = {}) {
     handoffActive: false,
     handoffScene: '',
     ...escapeFields,
+    ...yieldFields,
     code: locked ? (configured ? 'locked_configured' : 'locked_not_configured') : 'unlocked',
     relockPending,
     message: locked
@@ -1046,7 +1504,7 @@ async function unlockScreen(deps = {}) {
 }
 
 /** 收尾：把屏幕重新锁上（Control-Command-Q）。只有明确调用才做。 */
-async function lockScreen(deps = {}) {
+async function lockScreen(deps = {}, options = {}) {
   const platform = deps.platform || process.platform;
   if (platform !== 'darwin') {
     return { action: 'lock', ok: false, changed: false, state: 'unsupported', code: 'unsupported_platform', message: 'dsh_screen_guard 目前只支持 macOS。' };
@@ -1056,7 +1514,8 @@ async function lockScreen(deps = {}) {
   if (result.code !== 0) {
     return { action: 'lock', ok: false, changed: false, state: 'unknown', code: 'osascript_failed', message: `锁屏快捷键发送失败（exit ${result.code}）。` };
   }
-  clearTaskRelock(deps, { all: true });
+  // 让位流程在锁屏后还要从待回锁名单捕获 relockAgents（activateYield），不能在这里先清空。
+  if (options.preserveTaskRelock !== true) clearTaskRelock(deps, { all: true });
   return { action: 'lock', ok: true, changed: true, state: 'unknown', code: 'lock_sent', message: '已发送锁定屏幕快捷键（Control-Command-Q）。' };
 }
 
@@ -1109,14 +1568,15 @@ function registerScreenGuardTool(ctx, deps = {}) {
       + 'Actions: status reports locked/unlocked and whether configured; enroll asks the user locally, once, for the screen password (never pass a password as an argument); unlock covers every display with a blue privacy overlay showing 请勿打扰 by default, then wakes the display, types the saved password at the macOS lock screen and verifies the state again; lock locks the screen again after you finish. '
       + 'privacy_on covers every display with a local always-on-top blue AppKit overlay showing 请勿打扰 (screen-capture invisibility has not been verified), privacy_status reports whether that overlay is on, and privacy_off removes it. '
       + 'human_handoff enters the generic human-takeover state for a task you cannot finish: the first defined scene is captcha (a complex graphical verification the Agent cannot solve). It turns the privacy overlay off, pauses task-end relock, and blocks cua_run_code with a deny until human_resume. scene is an open string; add new scene values later without changing this interface. human_resume, called after the user says they are done, restores the privacy overlay and the pre-handoff task-end relock and re-opens the gate. '
-      + 'Privacy-screen double Esc: while the blue privacy overlay is on, two Esc presses within 1.5 seconds lock the screen first (verified), then remove the overlay and enter the human-takeover state with scene escape. It is a passive global key monitor and does not consume Esc. status reports escapeMonitorStatus. '
+      + 'Yield mode (v0.7.0) is for the human coming back while the Agent is working: while the privacy overlay is on, two Esc presses within 1.5 seconds lock the screen first (verified), remove the overlay and enter yield mode instead of a hard handoff. In yield mode cua_run_code calls are queued (awaited, not denied and not lost), the task-end relock is paused, and the human can type their password and use the machine. Exit either by pressing the global yield-resume hotkey (default Control+Escape, Carbon hotkey, no accessibility permission needed; configure with config.yieldHotkey, empty string disables) or automatically after the HID idle time reaches config.yieldIdleMs (default 300000 ms; 0 disables auto-resume). On exit the privacy overlay is raised again, relock is re-armed and every queued call proceeds (auto-unlock still runs if the screen is locked). yield_enter / yield_exit expose the same transition through the tool. status reports yieldActive, yieldWaiting and yieldHotkeyStatus. '
+      + 'Privacy-screen double Esc is a passive global key monitor (NSEvent) and does not consume Esc. status reports escapeMonitorStatus. '
       + 'After unlock, read a fresh computer-use state before UI actions. If relock_on_task_end is true (the default), a pending task-end re-lock is remembered for this Agent: when its agent/status becomes idle (the turn finishes or exits), it first removes the privacy overlay and then locks the screen. There is no countdown or time limit. Call lock at any time to re-lock immediately. If unlock fails after raising the overlay, it removes the overlay it raised. Call privacy_off before handing the screen back.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['status', 'enroll', 'unlock', 'lock', 'privacy_on', 'privacy_off', 'privacy_status', 'human_handoff', 'human_resume'],
-        description: 'status: report whether the macOS console session is locked and whether a password is configured. enroll: show a local hidden-answer dialog so the user can enter their screen password once; it is stored in the dedicated ai.dsh.screen-guard Keychain item for automatic use later (never pass a password as an argument). unlock: one-shot unlock. lock: send the lock-screen shortcut when finished. privacy_on / privacy_off: add or remove the blue privacy overlay showing 请勿打扰 on every display. privacy_status: report whether the overlay is on. human_handoff: enter the generic human-takeover state for a blocked task (first defined scene: captcha); human_resume: call after the user says they are done to leave it and restore the gate.',
+        enum: ['status', 'enroll', 'unlock', 'lock', 'privacy_on', 'privacy_off', 'privacy_status', 'human_handoff', 'human_resume', 'yield_enter', 'yield_exit'],
+        description: 'status: report whether the macOS console session is locked and whether a password is configured. enroll: show a local hidden-answer dialog so the user can enter their screen password once; it is stored in the dedicated ai.dsh.screen-guard Keychain item for automatic use later (never pass a password as an argument). unlock: one-shot unlock. lock: send the lock-screen shortcut when finished. privacy_on / privacy_off: add or remove the blue privacy overlay showing 请勿打扰 on every display. privacy_status: report whether the overlay is on. human_handoff: enter the generic human-takeover state for a blocked task (first defined scene: captcha); human_resume: call after the user says they are done to leave it and restore the gate. yield_enter: with the privacy overlay on, lock the screen (verified) and enter yield mode so the human can use the machine while cua_run_code calls queue; yield_exit: leave yield mode, restore the overlay/relock and release the queued calls.',
       },
       scene: {
         type: 'string',
@@ -1156,6 +1616,16 @@ function registerScreenGuardTool(ctx, deps = {}) {
           escapeMonitorStatus: { type: 'string' },
           escapeMonitorRegistered: { type: 'boolean' },
           escapeMonitorMessage: { type: 'string' },
+          yieldActive: { type: 'boolean' },
+          yieldReason: { type: 'string' },
+          yieldStartedAt: { type: 'number' },
+          yieldWaiting: { type: 'number' },
+          yieldHotkeyEnabled: { type: 'boolean' },
+          yieldHotkeyAccelerator: { type: 'string' },
+          yieldHotkeyStatus: { type: 'string' },
+          yieldHotkeyRegistered: { type: 'boolean' },
+          queued: { type: 'number' },
+          privacyRestored: { type: 'boolean' },
         },
       },
       render: (_args, value) => [{ type: 'text', text: String(value?.message || value?.code || 'dsh_screen_guard') }],
@@ -1169,13 +1639,15 @@ function registerScreenGuardTool(ctx, deps = {}) {
       }
       if (args.action === 'human_handoff') return humanHandoff({ ...callDeps, scene: args.scene, reason: args.reason });
       if (args.action === 'human_resume') return humanResume(callDeps);
+      if (args.action === 'yield_enter') return enterYield(callDeps);
+      if (args.action === 'yield_exit') return exitYield(callDeps, 'manual');
       if (args.action === 'enroll') return enrollScreenPassword(callDeps);
       if (args.action === 'unlock') return unlockScreen({ ...callDeps, relockOnTaskEnd: args.relock_on_task_end !== false, privacyOnUnlock: args.privacy_on_unlock !== false });
       if (args.action === 'lock') return lockScreen(callDeps);
       if (args.action === 'privacy_on') return privacyOn(callDeps);
       if (args.action === 'privacy_off') return privacyOff(callDeps);
       if (args.action === 'privacy_status') return privacyStatus(callDeps);
-      return { action: String(args.action || ''), ok: false, changed: false, state: 'unknown', code: 'invalid_action', message: 'action 必须是 status、enroll、unlock、lock、privacy_on、privacy_off、privacy_status、human_handoff 或 human_resume。' };
+      return { action: String(args.action || ''), ok: false, changed: false, state: 'unknown', code: 'invalid_action', message: 'action 必须是 status、enroll、unlock、lock、privacy_on、privacy_off、privacy_status、human_handoff、human_resume、yield_enter 或 yield_exit。' };
     },
   }));
 }
@@ -1188,6 +1660,7 @@ function installScreenGuard(ctx, deps = {}) {
   installTaskEndRelock(ctx, deps);
   installAutoUnlock(ctx, deps);
   installEscapeTakeoverMonitor(ctx, deps);
+  installYieldHotkey(ctx, deps);
   return registered;
 }
 
@@ -1239,4 +1712,19 @@ module.exports = {
   taskRelockStatus,
   relockOnTaskEnd,
   unlockScreen,
+  activateYield,
+  enterYield,
+  exitYield,
+  yieldStateFor,
+  yieldStatus,
+  yieldHotkeyStatusView,
+  waitWhileYielding,
+  readHidIdleMs,
+  lockScreenVerified,
+  parseYieldHotkey,
+  startYieldHotkey,
+  stopYieldHotkey,
+  handleYieldHotkeyPress,
+  installYieldHotkey,
+  maybeAutoResumeFromIdle,
 };

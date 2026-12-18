@@ -63,6 +63,10 @@ const COMMANDS = new Map([
     if (pidAlive(readPrivacyPid())) return { ...result, state: 'privacy_on', code: 'privacy_on', message: '本机隐私屏遮罩开着（CLI）。' };
     return result;
   }],
+  // 让位态的排队/闲置监听/热键都活在宿主插件的常驻进程里；CLI 是独立短命进程，
+  // 这里的状态带不到宿主，显式报错而不是假装成功。真要用：隐私屏上双 Esc、Control+Escape，或调 dsh_screen_guard 工具。
+  ['yield-enter', () => ({ action: 'yield_enter', ok: false, changed: false, state: 'normal', code: 'cli_yield_unsupported', message: '让位模式只在 DSH 宿主插件进程内有效：请在隐私屏开着时连按两下 Esc，或调用 dsh_screen_guard 工具的 yield_enter。' })],
+  ['yield-exit', () => ({ action: 'yield_exit', ok: false, changed: false, state: 'normal', code: 'cli_yield_unsupported', message: '接回只在 DSH 宿主插件进程内有效：请按 Control+Escape（或配置的让位恢复热键），或调用 dsh_screen_guard 工具的 yield_exit。' })],
 ]);
 
 const USAGE = [
@@ -75,6 +79,8 @@ const USAGE = [
   '  privacy-on       Cover every display with the blue 请勿打扰 privacy overlay.',
   '  privacy-off      Remove the privacy overlay.',
   '  privacy-status   Report whether the privacy overlay is on.',
+  '  yield-enter      Not supported in CLI (host-process state); use double-Esc or the tool action.',
+  '  yield-exit       Not supported in CLI (host-process state); use the hotkey or the tool action.',
   '',
   'Prints one JSON object. Exit code is 0 when ok is true, otherwise 1.',
 ].join('\n');
